@@ -1861,7 +1861,12 @@ def verify_legacy_lt29_bass_notes(
         covers `p+12` (`overlap >= 50 ms`), or promotes `p -> p+12` to recover the real fundamental!
       - Drops silent-rest ghosts (`h1_p <= -74 dB` and `h1_up <= -74 dB`).
     """
-    stats = {"kept_lt29": 0, "promoted_lt29_oct": 0, "dropped_lt29_sub": 0, "dropped_lt29_silent": 0}
+    stats = {
+        "kept_lt29": 0,
+        "promoted_lt29_oct": 0,
+        "dropped_lt29_sub": 0,
+        "dropped_lt29_silent": 0,
+    }
     if not lt29_notes:
         return [], stats
     import audio_midi_pro as _amp  # noqa: PLC0415
@@ -1878,12 +1883,14 @@ def verify_legacy_lt29_bass_notes(
     sr_i = int(sr)
     min_len = int(round(0.45 * sr_i))
     max_len = int(round(1.20 * sr_i))
+    all_ctx_notes = list(lt29_notes) + list(b4_notes)
 
     out: List[Dict[str, Any]] = []
-    for n in lt29_notes:
+    for _idx_n, n in enumerate(lt29_notes):
         p = int(n["pitch"])
         t0 = max(0.0, float(n["start"]))
         t1 = max(t0 + 0.05, float(n["end"]))
+        dur_n = t1 - t0
         s0 = max(0, int(round(t0 * sr_i)))
         s1 = min(n_tot, int(round(min(t1, t0 + 1.20) * sr_i)))
         if (s1 - s0) < min_len:
@@ -1920,6 +1927,56 @@ def verify_legacy_lt29_bass_notes(
                 or (h1_p >= h1_up - 18.0 and snr_p >= 4.0 and h3_p >= h1_up - 8.0)
             )
         )
+        if real_sub and dur_n < 0.12:
+            # Rayleigh-resolved adjacent-semitone glitch guard (`Contract 100`, Bug A):
+            # A <120 ms (<~4-5 cycle) delegated sub-bass blip sitting within <=60 ms of an adjacent
+            # semitone `p+-1` can pass the 0.45 s sub-Rayleigh check via skirt leakage from `p+-1`
+            # (e.g. `fkj 05_bass` 70 ms `E1` glitch inside a pure `D#1` sustain). Drop ONLY when BOTH:
+            #   (1) over a Rayleigh-resolved Hann window (`max(0.85 s, 1.8 / df_semi)`), `p+-1` beats `p` by >= 3.0 dB, AND
+            #   (2) inside the blip's own `[t0, t1]` interval, `p` does NOT beat `p+-1` at `H1` (> +0.5 dB)
+            #       or at `H2` (>= +2.0 dB), preserving 100% of genuine brief chromatic passing notes!
+            adj_ps = {
+                int(m["pitch"])
+                for _jm, m in enumerate(all_ctx_notes)
+                if (_jm != _idx_n)
+                and abs(int(m["pitch"]) - p) == 1
+                and float(m["end"]) >= t0 - 0.06
+                and float(m["start"]) <= t1 + 0.06
+            }
+            if adj_ps:
+                df_semi = max(0.5, f_p * ((2.0 ** (1.0 / 12.0)) - 1.0))
+                ray_s = min(1.50, max(0.85, 1.8 / df_semi))
+                ray_len = min(n_tot, int(round(ray_s * sr_i)))
+                mid_i = int(round(0.5 * (t0 + t1) * sr_i))
+                r0 = max(0, mid_i - ray_len // 2)
+                r1 = min(n_tot, r0 + ray_len)
+                r0 = max(0, r1 - ray_len)
+                o0 = max(0, int(round(t0 * sr_i)))
+                o1 = min(n_tot, int(round(t1 * sr_i)))
+                if (r1 - r0) >= min_len and (o1 - o0) >= 256:
+                    seg_r = arr[r0:r1]
+                    win_r = np.hanning(len(seg_r))
+                    t_r = np.arange(len(seg_r), dtype=np.float64) / float(sr_i)
+                    seg_o = arr[o0:o1]
+                    win_o = np.hanning(len(seg_o))
+                    t_o = np.arange(len(seg_o), dtype=np.float64) / float(sr_i)
+                    ct_adj = (-15.0, 0.0, 15.0)
+                    h1_p_r = max(_amp._nb_tone_power_db(seg_r, t_r, win_r, f_p * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                    h1_p_o = max(_amp._nb_tone_power_db(seg_o, t_o, win_o, f_p * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                    h2_p_o = max(_amp._nb_tone_power_db(seg_o, t_o, win_o, 2.0 * f_p * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                    is_adj_glitch = False
+                    for ap in sorted(adj_ps):
+                        f_ap = a4_hz * (2.0 ** ((float(ap) - 69.0) / 12.0))
+                        h1_ap_r = max(_amp._nb_tone_power_db(seg_r, t_r, win_r, f_ap * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                        h1_ap_o = max(_amp._nb_tone_power_db(seg_o, t_o, win_o, f_ap * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                        h2_ap_o = max(_amp._nb_tone_power_db(seg_o, t_o, win_o, 2.0 * f_ap * (2.0 ** (dc / 1200.0)), True) for dc in ct_adj)
+                        if (h1_ap_r >= h1_p_r + 3.0) and (h1_ap_o >= h1_p_o - 0.5) and (h2_p_o < h2_ap_o + 2.0):
+                            is_adj_glitch = True
+                            break
+                    if is_adj_glitch:
+                        stats["dropped_lt29_adj_glitch"] = int(stats.get("dropped_lt29_adj_glitch", 0)) + 1
+                        continue
+
         if real_sub:
             out.append(dict(n))
             stats["kept_lt29"] += 1

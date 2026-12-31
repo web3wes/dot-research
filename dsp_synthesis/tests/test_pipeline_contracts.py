@@ -10278,6 +10278,208 @@ def test_98_section_tune_preserves_baseline_pb_and_rejects_healthy_tile_regressi
     )
 
 
+def test_99_per_stem_tuning_h5_quiet_chord_neutral_h1_and_step3_soft_seed() -> None:
+    """Contract 99 (4-Song Arm-2 General Fixes 1-4):
+    1. Per-stem Layer3-Tuning preservation (`estimate_song_consensus_tuning_cents` returns `by_stem_peaks`;
+       `_resolve_stem_pre_tune_cents` preserves divergent high-confidence stems like `+28.7 ct` pad,
+       `+24.3 ct` bass, and `+0.3 ct -> 0.0 ct` in-tune piano while protecting low-peak bass `n_pks=4`
+       and tightly aligned siblings within `< 10 ct`).
+    2. Dry-VST Gate H1 octave-resolved physical `H5` (`pm + 28 st`) overtone exemption: exempts real
+       `H5` (`G5=79` from `D#3=51`), while STILL hard-catching `+4 st` major-3rd fundamental defects
+       (`G3=55 = 51+4`, Contract 18 parity!).
+    3. Dry-VST Gate H1 narrowband ref-fundamental verification on dense 7-note quiet chord tones:
+       exempts genuine quiet `-16 dB` played chord tones (`snr >= 12 dB` in ref, `sim >= 0.85`), while
+       STILL hard-catching truly absent hallucinated MIDI notes.
+    4. Deterministic pure-harmonic `_audit_neutral_harmonic_midi_h1` passes clean MIDI and rejects
+       corrupted wrong-note MIDI; `Step3-PatchRet` sub-threshold `__INIT__` soft-seed guard keeps
+       `< 0.72` rescues unlocked while preserving `>= 0.72` ownership locks (Contract 59).
+    """
+    import audio_diagnostics_pro as adp
+    import render_handoff as rh
+
+    # 1. Per-stem Layer3-Tuning preservation
+    tc_kay = {
+        "consensus_ct": 0.0, "raw_consensus_ct": 5.3, "engaged": False,
+        "by_stem_ct": {"05_bass": -18.0, "06_other_synth_pad": 28.7},
+        "by_stem_peaks": {"05_bass": 4, "06_other_synth_pad": 18},
+    }
+    assert rh._resolve_stem_pre_tune_cents("06_other_synth_pad", 0.0, False, tc_kay, is_bass=False) == 28.7
+    assert rh._resolve_stem_pre_tune_cents("05_bass", 0.0, False, tc_kay, is_bass=True) == 0.0  # n_pks=4 protected!
+    tc_tc = {
+        "consensus_ct": 12.6, "raw_consensus_ct": 12.6, "engaged": True,
+        "by_stem_ct": {"05_bass": 24.3, "06_guitar": 22.9, "07_piano": 0.3, "08_lead": 15.1},
+        "by_stem_peaks": {"05_bass": 7, "06_guitar": 16, "07_piano": 17, "08_lead": 12},
+    }
+    assert rh._resolve_stem_pre_tune_cents("05_bass", 12.6, True, tc_tc, is_bass=True) == 24.3
+    assert rh._resolve_stem_pre_tune_cents("06_guitar", 12.6, True, tc_tc, is_bass=False) == 22.9
+    assert rh._resolve_stem_pre_tune_cents("07_piano", 12.6, True, tc_tc, is_bass=False) == 0.0
+    assert rh._resolve_stem_pre_tune_cents("08_lead", 12.6, True, tc_tc, is_bass=False) == 12.6  # diff=2.5 < 10
+
+    # Verify `estimate_song_consensus_tuning_cents` populates `by_stem_peaks`
+    n_t = 3 * SR
+    t_ax = np.arange(n_t, dtype=np.float32) / float(SR)
+    y_sh = (
+        0.18 * np.sin(2.0 * np.pi * (440.0 * (2.0 ** (28.0 / 1200.0))) * t_ax)
+        + 0.14 * np.sin(2.0 * np.pi * (659.25 * (2.0 ** (28.0 / 1200.0))) * t_ax)
+    ).astype(np.float32)
+    tc_live = adp.estimate_song_consensus_tuning_cents(None, {"06_pad": np.column_stack([y_sh, y_sh])}, SR)
+    assert "by_stem_peaks" in tc_live and isinstance(tc_live["by_stem_peaks"], dict)
+
+    # 2. Octave-resolved physical H5 (pm + 28) vs +4st fundamental transpose defect (pm + 4)
+    # Ref plays D#3 (51, 155.56 Hz) + A#3 (58, 233.08 Hz)
+    f_ds3 = 440.0 * (2.0 ** ((51 - 69) / 12.0))
+    f_as3 = 440.0 * (2.0 ** ((58 - 69) / 12.0))
+    f_g5_h5 = 5.0 * f_ds3  # exact H5 = MIDI 79 (G5 = 51 + 28)
+    f_g3_m3 = 440.0 * (2.0 ** ((55 - 69) / 12.0))  # +4st defect = MIDI 55 (G3 = 51 + 4)
+    ref_h5 = (0.20 * np.sin(2.0 * np.pi * f_ds3 * t_ax) + 0.18 * np.sin(2.0 * np.pi * f_as3 * t_ax)).astype(np.float32)
+    midi_h5 = [{"start": 0.0, "end": 3.0, "pitch": 51, "vel": 100}, {"start": 0.0, "end": 3.0, "pitch": 58, "vel": 100}]
+    rend_real_h5 = (ref_h5 + 0.14 * np.sin(2.0 * np.pi * f_g5_h5 * t_ax)).astype(np.float32)
+    rend_bad_m3 = (ref_h5 + 0.22 * np.sin(2.0 * np.pi * f_g3_m3 * t_ax)).astype(np.float32)
+    h1_real_h5 = adp.audit_bar_level_harmony_h1(ref_h5, rend_real_h5, SR, ref_mix_mono=ref_h5, dry_mode=True, midi_notes=midi_h5)
+    h1_bad_m3 = adp.audit_bar_level_harmony_h1(ref_h5, rend_bad_m3, SR, ref_mix_mono=ref_h5, dry_mode=True, midi_notes=midi_h5)
+    assert h1_real_h5["wrong_tone_events"] == 0, f"Physical H5 (p+28) falsely flagged: {h1_real_h5}"
+    assert h1_bad_m3["wrong_tone_events"] >= 1, f"+4st fundamental defect (p+4) missed: {h1_bad_m3}"
+
+    # 3. Dense 7-note quiet real chord tone (G#3 @ -16 dB in ref, loud in R) vs absent wrong MIDI note (D4)
+    jazz_pitches = [(49, 0.22), (53, 0.20), (56, 0.035), (60, 0.20), (63, 0.18), (65, 0.18), (70, 0.22)]
+    ref_jz = np.zeros(n_t, dtype=np.float64)
+    rend_jz_ok = np.zeros(n_t, dtype=np.float64)
+    midi_jz = []
+    for pm, amp_l in jazz_pitches:
+        f_p = 440.0 * (2.0 ** ((pm - 69) / 12.0))
+        ref_jz += amp_l * np.sin(2.0 * np.pi * f_p * t_ax)
+        amp_r = 0.14 if pm == 56 else amp_l  # G#3 (56) louder in R (relL~0.16 < 0.22, relR~0.64 >= 0.45)
+        rend_jz_ok += amp_r * np.sin(2.0 * np.pi * f_p * t_ax)
+        midi_jz.append({"start": 0.0, "end": 3.0, "pitch": pm, "vel": 85})
+    h1_jz_ok = adp.audit_bar_level_harmony_h1(ref_jz.astype(np.float32), rend_jz_ok.astype(np.float32), SR, ref_mix_mono=ref_jz.astype(np.float32), dry_mode=True, midi_notes=midi_jz)
+    assert h1_jz_ok["wrong_tone_events"] == 0, f"Verified quiet jazz chord tone falsely flagged: {h1_jz_ok}"
+    # Negative control: inject truly absent wrong MIDI note D4 (62)
+    f_d4 = 440.0 * (2.0 ** ((62 - 69) / 12.0))
+    rend_jz_bad = (rend_jz_ok + 0.18 * np.sin(2.0 * np.pi * f_d4 * t_ax)).astype(np.float32)
+    midi_jz_bad = midi_jz + [{"start": 0.0, "end": 3.0, "pitch": 62, "vel": 100}]
+    h1_jz_bad = adp.audit_bar_level_harmony_h1(ref_jz.astype(np.float32), rend_jz_bad, SR, ref_mix_mono=ref_jz.astype(np.float32), dry_mode=True, midi_notes=midi_jz_bad)
+    assert h1_jz_bad["wrong_tone_events"] >= 1, f"Absent wrong MIDI note D4 escaped detection: {h1_jz_bad}"
+
+    # 4. Deterministic Neutral-MIDI-H1 probe & Step3 soft-seed lock guard
+    neu_ok = rh._audit_neutral_harmonic_midi_h1(ref_jz.astype(np.float32), midi_jz, SR, ref_mix_mono=ref_jz.astype(np.float32))
+    neu_bad = rh._audit_neutral_harmonic_midi_h1(ref_jz.astype(np.float32), midi_jz_bad, SR, ref_mix_mono=ref_jz.astype(np.float32))
+    assert neu_ok["passed"] is True and neu_ok["wrong"] == 0 and neu_ok["m2x"] == 0, f"Neutral probe rejected clean MIDI: {neu_ok}"
+    assert neu_bad["passed"] is False and neu_bad["wrong"] >= 1, f"Neutral probe missed corrupted MIDI: {neu_bad}"
+    rh_src = (REPO / "render_handoff.py").read_text(encoding="utf-8")
+    for tok in ("_resolve_stem_pre_tune_cents", "_audit_neutral_harmonic_midi_h1", "_s3_all_cleared_cat", "[Step3-PatchRet-SoftSeed]"):
+        assert tok in rh_src, f"render_handoff.py missing Fix 1-4 wiring token: {tok}"
+
+    print(
+        f"  [PASS] Contract 99: Per-stem A4 tuning (+28.7/+24.3/+0.0ct, n_pks=4 guarded), octave-resolved H5 "
+        f"(H5=0, +4st={h1_bad_m3['wrong_tone_events']}), quiet ref-fundamental chord tone (real=0, wrong={h1_jz_bad['wrong_tone_events']}), "
+        f"Neutral-MIDI-H1 (clean=PASS, corrupt=FAIL) & Step3 soft-seed lock guard verified"
+    )
+
+
+def test_100_lt29_rayleigh_adj_glitch_and_auto_escalate_h1_pass_rescue() -> None:
+    """Contract 100 (Bugs A & B from 4-Song fcc4354 Full-Render Audit):
+    1. Bug A (`verify_legacy_lt29_bass_notes`): Drops short (<120 ms) adjacent-semitone
+       sub-bass pitch-tracking glitches (`E1` 70 ms blip inside a pure `D#1` sustain)
+       via Rayleigh-resolved + inside-note `H1/H2` evidence, while 100% preserving:
+       (a) real short `D#1` tail notes of the same pitch, AND
+       (b) genuine brief 80 ms chromatic passing notes (`1.0 s D#1 -> 80 ms real E1`).
+    2. Bug B (`_should_adopt_auto_escalate_candidate`): Adopts a FULL `Dry-VST FastGate PASS`
+       backup rescuing a failing-`H1` incumbent with decisive penalty drop (`<= 0.65x`,
+       e.g. `fkj 05_bass` `247.9 -> 87.7`, `cqt84 -0.112`, `env_r +0.06`), while still
+       vetoing wild wrong-octave/timbre swaps (`cqt84 -0.22` or `env_r -0.18`) and preserving
+       strict `-0.045 / -0.07` when the incumbent already passed `H1`.
+    """
+    import hybrid_b4_step3_bridge as hb4
+    import render_handoff as rh
+
+    sr = 44100
+    dur = 3.0
+    t = np.arange(int(round(dur * sr)), dtype=np.float64) / float(sr)
+    f_ds1 = 440.0 * (2.0 ** ((27.0 - 69.0) / 12.0))  # 38.89 Hz (D#1)
+    f_e1 = 440.0 * (2.0 ** ((28.0 - 69.0) / 12.0))   # 41.20 Hz (E1)
+
+    # Case 1a: Pure D#1 sustain (0.40-1.60 s) with a spurious 70 ms E1 glitch (1.42-1.49 s) + real 70 ms D#1 tail (1.50-1.57 s)
+    wav_glitch = np.zeros_like(t)
+    m_ds = (t >= 0.40) & (t <= 1.60)
+    wav_glitch[m_ds] = 0.25 * (
+        np.sin(2.0 * np.pi * f_ds1 * t[m_ds])
+        + 0.20 * np.sin(4.0 * np.pi * f_ds1 * t[m_ds])
+        + 0.12 * np.sin(6.0 * np.pi * f_ds1 * t[m_ds])
+    )
+    st_glitch = np.column_stack([wav_glitch, wav_glitch]).astype(np.float32)
+    lt29_glitch = [
+        {"pitch": 27, "start": 0.42, "end": 1.40, "vel": 75},
+        {"pitch": 28, "start": 1.42, "end": 1.49, "vel": 59},  # spurious 70 ms E1 glitch
+        {"pitch": 27, "start": 1.50, "end": 1.57, "vel": 54},  # real 70 ms D#1 tail
+    ]
+    v_g, st_g = hb4.verify_legacy_lt29_bass_notes(lt29_glitch, [], st_glitch, sr=sr, pre_tune_cents=0.0)
+    kept_ps = [int(x["pitch"]) for x in v_g]
+    assert kept_ps == [27, 27], f"Expected E1 glitch dropped and both D#1 kept, got {kept_ps} ({st_g})"
+    assert st_g.get("dropped_lt29_adj_glitch") == 1, f"Expected dropped_lt29_adj_glitch=1, got {st_g}"
+
+    # Case 1b (Counterexample): Real 1.0 s D#1 (0.40-1.40 s) followed by a REAL 80 ms E1 chromatic passing note (1.41-1.49 s)
+    wav_pass = np.zeros_like(t)
+    m_p1 = (t >= 0.40) & (t <= 1.40)
+    m_p2 = (t >= 1.41) & (t <= 1.49)
+    wav_pass[m_p1] = 0.25 * (np.sin(2.0 * np.pi * f_ds1 * t[m_p1]) + 0.25 * np.sin(4.0 * np.pi * f_ds1 * t[m_p1]))
+    wav_pass[m_p2] = 0.25 * (np.sin(2.0 * np.pi * f_e1 * t[m_p2]) + 0.25 * np.sin(4.0 * np.pi * f_e1 * t[m_p2]))
+    st_pass = np.column_stack([wav_pass, wav_pass]).astype(np.float32)
+    lt29_pass = [
+        {"pitch": 27, "start": 0.40, "end": 1.40, "vel": 85},
+        {"pitch": 28, "start": 1.41, "end": 1.49, "vel": 85},  # genuine 80 ms E1 passing note!
+    ]
+    v_p, st_p = hb4.verify_legacy_lt29_bass_notes(lt29_pass, [], st_pass, sr=sr, pre_tune_cents=0.0)
+    assert [int(x["pitch"]) for x in v_p] == [27, 28], f"Real 80 ms E1 passing note falsely pruned! {v_p} ({st_p})"
+
+    # Case 2: `_should_adopt_auto_escalate_candidate` full-PASS H1 rescue vs strict guards
+    cur_fkj = {"passed": False, "penalty": 247.9, "d1_clicks": 0, "h1_pass": False, "h1_wrong": 2, "tun_ok": True, "tun_ct": -2.0, "tun_w16": 4.0, "det_ok": True, "d2_b17_ok": True, "cqt84": 0.657, "env_r": 0.71}
+    bk_tril = {"passed": True, "penalty": 87.7, "d1_clicks": 0, "h1_pass": True, "h1_wrong": 0, "tun_ok": True, "tun_ct": -12.0, "tun_w16": 16.0, "det_ok": True, "d2_b17_ok": True, "cqt84": 0.545, "env_r": 0.77}
+    ad_fkj, brk_fkj = rh._should_adopt_auto_escalate_candidate(cur_fkj, cur_fkj, bk_tril, is_created_wt=False)
+    assert ad_fkj and brk_fkj, f"Full-PASS H1 rescue (-65% pen) should adopt & break: {(ad_fkj, brk_fkj)}"
+
+    # Wild timbre collapse (`cqt84 -0.22`) still vetoed even on full PASS
+    bk_wild = dict(bk_tril, cqt84=0.43)
+    ad_w, _ = rh._should_adopt_auto_escalate_candidate(cur_fkj, cur_fkj, bk_wild, is_created_wt=False)
+    assert not ad_w, "Wild cqt84 collapse (-0.22) must remain vetoed!"
+
+    # When incumbent ALREADY passed H1, strict -0.045 cqt84 tolerance stays enforced
+    cur_h1_ok = dict(cur_fkj, h1_pass=True)
+    ad_strict, _ = rh._should_adopt_auto_escalate_candidate(cur_h1_ok, cur_h1_ok, bk_tril, is_created_wt=False)
+    assert not ad_strict, "Strict cqt84 (-0.045) guard must stay enforced when incumbent already passed H1!"
+
+    # Case 3: `batch_render_handoffs.wav_to_flac` MUST overwrite a stale `.flac` whenever `src_wav` is newer!
+    import os as _os100
+    import batch_render_handoffs as brh
+    import soundfile as _sf100
+    import tempfile as _tf100
+    with _tf100.TemporaryDirectory(prefix="c100_flac_") as _td100:
+        _p_td = Path(_td100)
+        _w_old = _p_td / "demo_premaster_stereo.wav"
+        _f_dst = _p_td / "demo_premaster_stereo.flac"
+        _a_old = np.zeros((4410, 2), dtype=np.float32)
+        _a_old[:, 0] = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(4410) / 44100.0)).astype(np.float32)
+        _a_old[:, 1] = _a_old[:, 0]
+        _sf100.write(str(_w_old), _a_old, 44100, subtype="PCM_24")
+        assert brh.wav_to_flac(_w_old, _f_dst), "Initial wav_to_flac failed"
+        # Backdate existing FLAC so a newly rendered WAV is strictly newer
+        _old_ts = _f_dst.stat().st_mtime - 120.0
+        _os100.utime(_f_dst, (_old_ts, _old_ts))
+        _a_new = np.zeros((4410, 2), dtype=np.float32)
+        _a_new[:, 0] = (0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(4410) / 44100.0)).astype(np.float32)
+        _a_new[:, 1] = _a_new[:, 0]
+        _sf100.write(str(_w_old), _a_new, 44100, subtype="PCM_24")
+        assert brh.wav_to_flac(_w_old, _f_dst), "Overwrite wav_to_flac failed"
+        _rd_new, _ = _sf100.read(str(_f_dst), dtype="float32", always_2d=True)
+        _err_new = float(np.max(np.abs(_rd_new - _a_new)))
+        assert _err_new < 1e-4, f"Stale FLAC was NOT overwritten by newer WAV! max_err={_err_new:.5f}"
+
+    print(
+        f"  [PASS] Contract 100: lt29 Rayleigh adj-glitch pruned (1/1) & real 80ms passing note kept (2/2) + "
+        f"AutoEscalate full-PASS H1 rescue adopted & wild/H1-OK controls vetoed + wav_to_flac stale-overwrite fixed",
+        flush=True,
+    )
+
+
 def main() -> int:
     t0 = time.perf_counter()
     print("=== PIPELINE PRE-FLIGHT CONTRACT TEST SUITE ===", flush=True)
@@ -10379,6 +10581,8 @@ def main() -> int:
         test_96_g08_math_abc_formant_overtone_deconv_and_chorus_saddle,
         test_97_zero_recipe_drum_reconcile_escalate_stack_tuning_pregate_and_rayleigh,
         test_98_section_tune_preserves_baseline_pb_and_rejects_healthy_tile_regressions,
+        test_99_per_stem_tuning_h5_quiet_chord_neutral_h1_and_step3_soft_seed,
+        test_100_lt29_rayleigh_adj_glitch_and_auto_escalate_h1_pass_rescue,
         # Contract 52 imports `h1_v6_model` in-process (installing `offline_guard_v126(allow_subprocess=False)`
         # in the test runner's sys.audit hook), so keep it LAST after all subprocess-spawning tests!
         test_52_v6_default_k1_exact_parity_with_bridge_and_dense_speed,

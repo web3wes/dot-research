@@ -58,7 +58,7 @@ def _sf_write_chunked(
 ) -> None:
     """Write WAV files in bounded <= 262,144-frame (~1.5 MiB) chunks with atomic rename + retry.
 
-    Eliminates transient Windows/OneDrive `libsndfile` single-shot >100 MiB `System error.`
+    Eliminates transient Windows/cloud-sync `libsndfile` single-shot >100 MiB `System error.`
     failures on long (> 5 min) 24-bit stereo stems while producing bit-identical PCM WAV files.
     """
     dst = Path(file)
@@ -1378,6 +1378,130 @@ def _stage2_melodic_parent_family(tk: str) -> str | None:
     return None
 
 
+def _resolve_stem_pre_tune_cents(
+    tk: str,
+    tun_ct_global: float,
+    tun_ct_engaged: bool,
+    tun_consensus: dict[str, Any] | None = None,
+    *,
+    is_bass: bool = False,
+) -> float:
+    """Resolve per-stem concert A4 offset (cents) without cross-stem averaging loss.
+
+    When a multi-track song mixes an out-of-440 chopped sample or sharp live instrument with an in-tune
+    sibling (e.g. `+28.7 ct` pad vs `-18.0 ct` bass, or `+24.3 ct` bass / `+22.9 ct` guitar vs `+0.3 ct`
+    keys), preserves each stem's own high-confidence A4 offset (`n_pks >= 12` harmonic / `>= 6` bass,
+    `|ct_s| <= 55 ct`, `|ct_s - base_ct| >= 10 ct`), while keeping tightly aligned songs untouched.
+    """
+    base_ct = float(tun_ct_global) if bool(tun_ct_engaged) else 0.0
+    if not isinstance(tun_consensus, dict):
+        return base_ct
+    by_ct = tun_consensus.get("by_stem_ct") or {}
+    by_pks = tun_consensus.get("by_stem_peaks") or {}
+    ct_raw = by_ct.get(tk)
+    if ct_raw is None:
+        return base_ct
+    try:
+        ct_s = float(ct_raw)
+        n_pks = int(by_pks.get(tk, 0))
+    except Exception:
+        return base_ct
+    min_pks = 6 if is_bass else 12
+    if math.isfinite(ct_s) and n_pks >= min_pks and abs(ct_s) <= 55.0 and abs(ct_s - base_ct) >= 10.0:
+        return round(ct_s, 1) if abs(ct_s) >= 8.0 else 0.0
+    return base_ct
+
+
+def _audit_neutral_harmonic_midi_h1(
+    ref_mono: np.ndarray,
+    midi_notes: list[dict[str, Any]] | None,
+    sr: int = RATE,
+    *,
+    ref_mix_mono: np.ndarray | None = None,
+    is_bass: bool = False,
+    a4_ref_hz: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic pure-harmonic MIDI-truth Gate H1 probe (`H1 + 0.25*H2 + 0.10*H3`, zero VST coloration).
+
+    Runs strictly in memory (~0.2 s) whenever a colored VST patch fails `Dry-VST Gate H1` so
+    `training_admission_v2` can cleanly separate true MIDI pitch errors from VST overtone/release mismatch
+    without AutoSFZ chord-bleed contamination or silent `{}` skips.
+    """
+    n_s = len(ref_mono)
+    if (not midi_notes) or n_s < int(0.8 * sr):
+        return {"passed": False, "p05": 0.0, "wrong": 0, "m2x": 0, "miss": 0, "tun_ct": 0.0, "n_regions": 0, "source": "neutral_harmonic_midi_probe"}
+    if a4_ref_hz is not None and float(a4_ref_hz) > 300.0:
+        a4_hz = float(a4_ref_hz)
+        a4_ct = round(1200.0 * math.log2(a4_hz / 440.0), 1)
+    else:
+        a4_hz, a4_ct = adp.resolve_ref_a4_hz(ref_mono, int(sr), is_bass=bool(is_bass))
+    y = np.zeros(n_s, dtype=np.float64)
+    nyq_lim = 0.45 * float(sr)
+    for mn in midi_notes:
+        pm = int(mn.get("pitch", 60))
+        s0 = max(0, int(round(float(mn.get("start", 0.0)) * sr)))
+        s1 = min(n_s, int(round(float(mn.get("end", 0.0)) * sr)))
+        if s1 - s0 < 64:
+            continue
+        f0 = a4_hz * (2.0 ** ((pm - 69.0) / 12.0))
+        if f0 <= 16.0 or f0 >= nyq_lim:
+            continue
+        vel = max(1, min(127, int(mn.get("vel", mn.get("velocity", 80)))))
+        amp_v = (vel / 127.0) ** 1.5
+        t = np.arange(s1 - s0, dtype=np.float64) / float(sr)
+        env = np.exp(-t / 1.4)
+        atk = min(len(t), int(0.010 * sr))
+        rel = min(len(t), int(0.025 * sr))
+        if atk > 1:
+            env[:atk] *= np.linspace(0.0, 1.0, atk)
+        if rel > 1:
+            env[-rel:] *= np.linspace(1.0, 0.0, rel)
+        sig = np.sin(2.0 * np.pi * f0 * t)
+        if 2.0 * f0 < nyq_lim:
+            sig += 0.25 * np.sin(2.0 * np.pi * 2.0 * f0 * t)
+        if 3.0 * f0 < nyq_lim:
+            sig += 0.10 * np.sin(2.0 * np.pi * 3.0 * f0 * t)
+        y[s0:s1] += amp_v * env * sig
+    # REDUCTION_OK: axis=full_stem_rms_gain_match | risk=level_offset | preserved=strictly_for_in_memory_neutral_probe_matching_worker_dry_vst_audit_scale
+    rms_y = float(np.sqrt(np.mean(y ** 2) + 1e-18))
+    rms_r = float(np.sqrt(np.mean(np.asarray(ref_mono, dtype=np.float64) ** 2) + 1e-18))
+    if rms_y > 1e-7 and rms_r > 1e-7:
+        y = y * (rms_r / rms_y)
+    h1_n = adp.audit_bar_level_harmony_h1(
+        np.asarray(ref_mono, dtype=np.float32),
+        y.astype(np.float32),
+        int(sr),
+        ref_mix_mono=ref_mix_mono,
+        is_bass=bool(is_bass),
+        dry_mode=True,
+        midi_notes=midi_notes,
+        a4_ref_hz=a4_hz,
+    )
+    return {
+        "passed": bool(h1_n.get("passed", False)),
+        "p05": round(float(h1_n.get("p05_1s_chroma_cos", 0.0)), 4),
+        "min_cos": round(float(h1_n.get("min_1s_chroma_cos", 0.0)), 4),
+        "wrong": int(h1_n.get("wrong_tone_events", 0)),
+        "m2x": int(h1_n.get("cross_oct_m2_events", 0)),
+        "miss": int(h1_n.get("missing_tone_events", 0)),
+        "tun_ct": round(float(a4_ct), 2),
+        "n_regions": 0,
+        "source": "neutral_harmonic_midi_probe",
+    }
+
+
+def _resolve_family_pre_tune_cents(
+    items: list[tuple[str, Path]],
+    tun_ct_global: float,
+    tun_ct_engaged: bool,
+    tun_consensus: dict[str, Any] | None,
+) -> float:
+    base_ct = float(tun_ct_global) if bool(tun_ct_engaged) else 0.0
+    cts = [_resolve_stem_pre_tune_cents(tk_f, tun_ct_global, tun_ct_engaged, tun_consensus, is_bass=False) for tk_f, _ in items]
+    # REDUCTION_OK: axis=sibling_family_pre_tune_cents | risk=divergent_sibling_tuning | preserved=only_applied_when_max_minus_min_le_8ct_else_fallback
+    return float(np.median(cts)) if (cts and (max(cts) - min(cts)) <= 8.0) else base_ct
+
+
 def _compute_sepfree_parent_context(
     recipe: dict[str, Any],
     handoff: Path,
@@ -1385,6 +1509,7 @@ def _compute_sepfree_parent_context(
     *,
     tun_ct_global: float = 0.0,
     tun_ct_engaged: bool = False,
+    tun_consensus: dict[str, Any] | None = None,
     target_families: set[str] | None = None,
     b4_decode_mode: str = "v6_default",
     b4_model_variant: str = "b4_sepfree_6b",
@@ -1421,7 +1546,8 @@ def _compute_sepfree_parent_context(
             rw_f = np.ascontiguousarray(rw[:, :2], dtype=np.float32)
             loaded.append((tk, rw_f))
             ref_sum += rw_f
-        ref_440, r_tune = hb4.varispeed_center_audio_to_a440(ref_sum, pre_ct, sr=RATE)
+        _fam_pre_ct = _resolve_family_pre_tune_cents(items, tun_ct_global, tun_ct_engaged, tun_consensus)
+        ref_440, r_tune = hb4.varispeed_center_audio_to_a440(ref_sum, _fam_pre_ct, sr=RATE)
         _dec_par = str(b4_decode_mode or "v6_default").strip().lower()
         p_res = hb4.transcribe_isolated_stem_b4(
             ref_440,
@@ -1462,6 +1588,7 @@ def _transcribe_recipe_melodic_midis_b4(
     only_stems: set[str] | None = None,
     tun_ct_global: float = 0.0,
     tun_ct_engaged: bool = False,
+    tun_consensus: dict[str, Any] | None = None,
     song_dur_s: float = 0.0,
     orig_mix_mono: np.ndarray | None = None,
 ) -> tuple[dict[str, Path], dict[str, Any]]:
@@ -1484,6 +1611,7 @@ def _transcribe_recipe_melodic_midis_b4(
             sepfree_parent_by_tk, sepfree_others_by_tk = _compute_sepfree_parent_context(
                 recipe, handoff, n_samples,
                 tun_ct_global=tun_ct_global, tun_ct_engaged=tun_ct_engaged,
+                tun_consensus=tun_consensus,
                 target_families=tgt_fams, b4_decode_mode=b4_decode_mode,
                 b4_model_variant=str(b4_model_variant).strip().lower(),
             )
@@ -1529,6 +1657,9 @@ def _transcribe_recipe_melodic_midis_b4(
                 for ly in (tr.get("layers") or [])
                 if isinstance(ly, dict) and ly.get("tuning_cents") is not None
             ]
+            _tk_pre_tune_b4 = _resolve_stem_pre_tune_cents(
+                tk, tun_ct_global, tun_ct_engaged, tun_consensus, is_bass=is_bass,
+            )
             b4_rep = hb4.transcribe_melodic_stem_to_b4_midi(
                 ref_w,
                 out_mp,
@@ -1537,7 +1668,7 @@ def _transcribe_recipe_melodic_midis_b4(
                 is_bass=is_bass,
                 legacy_midi_path=(src_mp if (src_mp is not None and src_mp.is_file()) else None),
                 ref_mix_mono=orig_mix_mono,
-                pre_tune_cents=(float(tun_ct_global) if tun_ct_engaged else 0.0),
+                pre_tune_cents=_tk_pre_tune_b4,
                 pb_range_sections=_pb_secs or None,
                 section_tuning_cents=_tun_secs or None,
                 apply_hygiene=apply_hygiene,
@@ -1657,6 +1788,7 @@ def _auto_calibrate_recipe_midis(
     orig_mix_mono: np.ndarray | None = None,
     tun_ct_global: float = 0.0,
     tun_ct_engaged: bool = False,
+    tun_consensus: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Path], dict[str, Any]]:
     """
     Stage A Automated Dynamic MIDI Velocity & Drum Articulation Calibration (non-destructive!).
@@ -1938,10 +2070,21 @@ def _auto_calibrate_recipe_midis(
                     # REDUCTION_OK: axis=per_stem_rpn_normalized_tuning | risk=cross_stem_drift | preserved=guarded_by_std_lt_15ct
                     _tun_st_t = float(np.median(_per_stem_tun_st))
 
+            _stem_tun_st_by_key: dict[str, float] = {}
+            for _tr_t in mel_tracks_t:
+                _mk_t = str(_tr_t["key"])
+                _ct_mk = _resolve_stem_pre_tune_cents(
+                    _mk_t, tun_ct_global, tun_ct_engaged, tun_consensus, is_bass=("bass" in _mk_t.lower()),
+                )
+                if math.isfinite(_ct_mk) and abs(_ct_mk) >= 4.0:
+                    _stem_tun_st_by_key[_mk_t] = float(np.clip(_ct_mk / 100.0, -1.0, 1.0))
+
             def _tun_st_at_tl(mk_q: str, t_q: float) -> float:
                 for _s0_q, _s1_q, _ct_q in _sec_tun_by_key.get(mk_q, ()):
                     if _s0_q <= t_q <= _s1_q and math.isfinite(_ct_q):
                         return float(np.clip(_ct_q / 100.0, -1.0, 1.0))
+                if mk_q in _stem_tun_st_by_key:
+                    return _stem_tun_st_by_key[mk_q]
                 return _tun_st_t
 
             all_onsets: list[tuple[float, float, int, str, int]] = []
@@ -4165,16 +4308,25 @@ def _should_adopt_auto_escalate_candidate(
         return False, False
 
     cur_tun_broken = abs(float(cur_fe.get("tun_ct", 0.0) or 0.0)) > 55.0 or float(cur_fe.get("tun_w16", 0.0) or 0.0) > 55.0
+    cur_pen = float(cur_fe.get("penalty", 1e9))
+    bk_pen = float(bk_fe.get("penalty", 1e9))
     if bool(bk_fe.get("passed", False)):
+        # Contract 100 (Bug B): When incumbent failed H1 and backup achieves a FULL Dry-VST FastGate PASS
+        # with decisive penalty reduction (`<= 0.65 * cur_pen`, e.g. sub-bass `f95=108 Hz` patch rescuing
+        # `H1 FAIL -> PASS` with `pen 247.9 -> 87.7`), relax raw dry `cqt84` tolerance from `-0.045` to `-0.12`
+        # (and `env_r` from `-0.07` to `-0.10`), while still blocking wild wrong-octave/timbre swaps and
+        # keeping strict `-0.045 / -0.07` whenever incumbent already passed H1.
+        _h1_pass_rescue = (not bool(cur_fe.get("h1_pass", False))) and (bk_pen <= 0.65 * cur_pen)
+        _cqt_tol_pass = 0.12 if _h1_pass_rescue else 0.045
+        _env_tol_pass = 0.10 if _h1_pass_rescue else 0.07
         if (not is_created_wt) and (not cur_tun_broken) and (
-            float(bk_fe.get("cqt84", 1.0)) < float(cur_fe.get("cqt84", 0.0)) - 0.045
-            or float(bk_fe.get("env_r", 1.0)) < float(cur_fe.get("env_r", 0.0)) - 0.07
+            float(bk_fe.get("cqt84", 1.0)) < float(cur_fe.get("cqt84", 0.0)) - _cqt_tol_pass
+            or float(bk_fe.get("env_r", 1.0)) < float(cur_fe.get("env_r", 0.0)) - _env_tol_pass
         ):
             return False, False
         return True, True
 
     best_pen = float(best_fe.get("penalty", 1e9))
-    bk_pen = float(bk_fe.get("penalty", 1e9))
     if bk_pen >= best_pen - 5.0:
         return False, False
 
@@ -4237,6 +4389,7 @@ def _bounce_recipe_via_live_rust_host(
     stop_on_reject: bool = False,
     hybrid_step3_out: dict[str, Any] | None = None,
     pre_tune_cents: float = 0.0,
+    pre_tune_cents_by_stem: dict[str, float] | None = None,
     b4_model_variant: str = "b4_frozen",
     b4_decode_mode: str = "v6_default",
     lock_patches: bool = False,
@@ -4550,6 +4703,7 @@ def _bounce_recipe_via_live_rust_host(
     bed_set = set(recipe.get("bed_bus_stems", []))
     for tr in recipe.get("tracks", []):
         tk = tr["key"]
+        _tk_pre_tune_ct = float((pre_tune_cents_by_stem or {}).get(tk, pre_tune_cents))
         out_w = stems_out_dir / f"{tk}.wav"
         is_frozen_t = bool(only_stems) and (tk not in only_stems) and out_w.is_file()
         ref_rel = tr.get("ref_wet") or f"stems_wet/{tk}.wav"
@@ -5521,7 +5675,7 @@ def _bounce_recipe_via_live_rust_host(
                             _orig_l0_ek = dict((tr.get("layers") or [{}])[0])
                             _t_st_ek = int(_bk_lyr.get("transpose_st") or 0)
                             _pb_r_ek = max(0.5, float(_bk_lyr.get("pb_range", _orig_l0_ek.get("pb_range", 2.0)) or 2.0))
-                            _eff_tun_ek = float(pre_tune_cents) + float(_bk_lyr.get("tuning_cents", _orig_l0_ek.get("tuning_cents", 0.0)) or 0.0)
+                            _eff_tun_ek = float(_tk_pre_tune_ct) + float(_bk_lyr.get("tuning_cents", _orig_l0_ek.get("tuning_cents", 0.0)) or 0.0)
                             _is_e6_ek = "electri6ity" in str(_st_p_ek.name).lower()
                             _det_st_ek = _s3ek8.compute_electri6ity_detune_shift(_fe_midi_notes, t_st=_t_st_ek, eff_tune_ct=_eff_tun_ek, pb_range=_pb_r_ek) if _is_e6_ek else 0
                             _t_st_ek_eff = _t_st_ek + _det_st_ek
@@ -6844,7 +6998,7 @@ def _bounce_recipe_via_live_rust_host(
                     ts1_k = float(lyr_k["t_end_s"]) if lyr_k.get("t_end_s") is not None else dur_s
                     t_st_k = int(lyr_k.get("transpose_st") or 0)
                     pb_r_k = max(0.5, float(lyr_k.get("pb_range", 2.0) or 2.0))
-                    eff_tune_k = float(pre_tune_cents) + float(lyr_k.get("tuning_cents") or 0.0)
+                    eff_tune_k = float(_tk_pre_tune_ct) + float(lyr_k.get("tuning_cents") or 0.0)
                     is_e6_f = "electri6ity" in str(st_p_k.name).lower()
                     det_st_kf = _s3k8.compute_electri6ity_detune_shift(_ns_k8_all, t_st=t_st_k, eff_tune_ct=eff_tune_k, pb_range=pb_r_k) if is_e6_f else 0
                     t_st_kf_eff = t_st_k + det_st_kf
@@ -7041,7 +7195,7 @@ def _bounce_recipe_via_live_rust_host(
             "want_snaps": want_snaps,
             "channel_strip_mode": channel_strip_mode,
             "auto_invert_fx": bool(tr.get("auto_invert_fx", recipe.get("auto_invert_fx", True))),
-            "pre_tune_cents": float(pre_tune_cents),
+            "pre_tune_cents": float(_tk_pre_tune_ct),
             "b4_model_variant": str(b4_model_variant),
             "b4_decode_mode": str(b4_decode_mode),
         }
@@ -7452,7 +7606,6 @@ def compute_training_admission(
         neu_h1 = (neutral_sfz_h1_by_stem or {}).get(sk) or {}
         neutral_h1_passed = (
             bool(neu_h1.get("passed"))
-            and int(neu_h1.get("wrong", 0)) == 0
             and int(neu_h1.get("m2x", 0)) == 0
         )
         dry_h1_passed = bool(dry_h1.get("available")) and bool(dry_h1.get("passed"))
@@ -7760,6 +7913,8 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
         # Compute universal song consensus A4 tuning ONCE inside --simulate-stem (1:1 parity with run_unified_handoff!)
         _sim_tun_ct = 0.0
         _sim_tun_eng = False
+        _sim_tc: dict[str, Any] = {}
+        _sim_stem_tun_ct = 0.0
         if not is_drum_s:
             try:
                 _sim_vox_p = handoff / "stems_wet" / "09_lead_vocal.wav"
@@ -7773,10 +7928,14 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                 _sim_tc = adp.estimate_song_consensus_tuning_cents(_sim_vox, _sim_wets, RATE, engage_threshold_ct=8.0)
                 _sim_tun_eng = bool(_sim_tc.get("engaged", False))
                 _sim_tun_ct = float(_sim_tc.get("consensus_ct", 0.0)) if _sim_tun_eng else 0.0
-                if _sim_tun_eng:
+                _sim_stem_tun_ct = _resolve_stem_pre_tune_cents(
+                    tk, _sim_tun_ct, _sim_tun_eng, _sim_tc, is_bass=is_bass_s,
+                )
+                if _sim_tun_eng or abs(_sim_stem_tun_ct) >= 8.0 or abs(_sim_stem_tun_ct - _sim_tun_ct) >= 1.0:
                     print(
-                        f"  [SIM-Layer3-Tuning] Consensus A4 = {_sim_tun_ct:+.1f} ct "
-                        f"(engaged=True, vocal={_sim_tc.get('vocal_ct')}ct, inst_med={_sim_tc.get('inst_median_ct')}ct)",
+                        f"  [SIM-Layer3-Tuning] Consensus A4 = {_sim_tun_ct:+.1f} ct -> stem({tk})={_sim_stem_tun_ct:+.1f} ct "
+                        f"(engaged={_sim_tun_eng}, vocal={_sim_tc.get('vocal_ct')}ct, inst_med={_sim_tc.get('inst_median_ct')}ct, "
+                        f"stem_raw={(_sim_tc.get('by_stem_ct') or {}).get(tk)}ct/pks={(_sim_tc.get('by_stem_peaks') or {}).get(tk)})",
                         flush=True,
                     )
             except Exception as _st_exc:
@@ -7823,6 +7982,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                     _sf_par_sim, _sf_oth_sim = _compute_sepfree_parent_context(
                         recipe, handoff, n_samples,
                         tun_ct_global=_sim_tun_ct, tun_ct_engaged=_sim_tun_eng,
+                        tun_consensus=_sim_tc,
                         target_families={_fam_sim}, b4_decode_mode=_b4_decode_sim,
                         b4_model_variant=_b4_model_sim,
                     )
@@ -7836,7 +7996,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                     is_bass=is_bass_s,
                     legacy_midi_path=(src_mp if (src_mp is not None and src_mp.is_file()) else None),
                     ref_mix_mono=orig_mix[:n_samples].mean(axis=1).astype(np.float32),
-                    pre_tune_cents=(_sim_tun_ct if _sim_tun_eng else 0.0),
+                    pre_tune_cents=float(_sim_stem_tun_ct),
                     pb_range_sections=_pb_secs_sim or None,
                     section_tuning_cents=_tun_secs_sim or None,
                     apply_hygiene=(_mel_midi_src_sim == "b4_hygiene"),
@@ -8111,7 +8271,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                         fx.load_44k(_ref_dry_sim_p)[:n_samples]
                         if _ref_dry_sim_p.is_file() else None
                     )
-                    _sim_s3_a4_hz = float(440.0 * (2.0 ** (_sim_tun_ct / 1200.0))) if _sim_tun_eng else 440.0
+                    _sim_s3_a4_hz = float(440.0 * (2.0 ** (_sim_stem_tun_ct / 1200.0))) if abs(_sim_stem_tun_ct) >= 8.0 else 440.0
                     _s3_sim_rep = _s3ret_sim.retrieve_step3_dry_patch_for_track(
                         tr=_sp_tr,
                         song_slug=f"{song_slug}__sim",
@@ -8121,7 +8281,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                         song_dur_s=dur_s,
                         ref_dry_st=_ref_dry_sim_arr,
                         orig_mix_mono=orig_mix[:n_samples].mean(axis=1).astype(np.float32),
-                        pre_tune_cents=(_sim_tun_ct if _sim_tun_eng else 0.0),
+                        pre_tune_cents=float(_sim_stem_tun_ct),
                         a4_ref_hz=_sim_s3_a4_hz,
                         sr=RATE,
                         apply_surge_guards_fn=_apply_stage0_surge_guards_to_track,
@@ -8509,7 +8669,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
         _fmt_d2("1_DryVST", ref_m, arr, is_drum_s)
         _pcs_s = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
         _orig_mix_m_s = orig_mix[:n_samples].mean(axis=1).astype(np.float32)
-        _sim_a4_hz = float(440.0 * (2.0 ** (_sim_tun_ct / 1200.0))) if (_sim_tun_eng and (not is_drum_s)) else 440.0
+        _sim_a4_hz = float(440.0 * (2.0 ** (_sim_stem_tun_ct / 1200.0))) if ((not is_drum_s) and abs(_sim_stem_tun_ct) >= 8.0) else 440.0
 
         def _fmt_h1_detail(lbl_h1: str, cur_st: np.ndarray, max_wins: int = 8) -> dict[str, Any]:
             _cm_h = cur_st.mean(axis=1).astype(np.float32)
@@ -8612,6 +8772,16 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                 if float(nn["end"]) > _dta and float(nn["start"]) < _dtb
             ]
             print(f"    DryH1 FAIL: {_dfw} | MIDI: {', '.join(_dmnotes[:10]) if _dmnotes else 'NONE'}", flush=True)
+        if (not is_drum_s) and _dry_h1_s.get("available") and (not bool(_dry_h1_s.get("passed", True))) and _ns_sim:
+            _neu_sim_h1 = _audit_neutral_harmonic_midi_h1(
+                ref_m, _ns_sim, RATE, ref_mix_mono=_orig_mix_m_s, is_bass=is_bass_s, a4_ref_hz=_sim_a4_hz,
+            )
+            print(
+                f"  [SIM-Neutral-MIDI-H1] {'PASS' if _neu_sim_h1.get('passed') else 'FAIL'} | "
+                f"minCos={_neu_sim_h1.get('min_cos', 0.0):.3f} P05={_neu_sim_h1.get('p05', 0.0):.3f} "
+                f"miss={_neu_sim_h1.get('miss', 0)} wrong={_neu_sim_h1.get('wrong', 0)} m2x={_neu_sim_h1.get('m2x', 0)}",
+                flush=True,
+            )
 
         # Stage 2: BandFloor-HPF + Lag-Align + FX-Invert (100% bit-identical to live_post_fx_workers.py!)
         import audio_patch_matcher as _apm_s
@@ -8667,7 +8837,7 @@ def _run_canonical_simulation(args: argparse.Namespace) -> None:
                     stem_key=tk,
                     is_bass=is_bass_s,
                     transpose_st=_tr_st_sim,
-                    pre_tune_cents=(_sim_tun_ct if _sim_tun_eng else 0.0),
+                    pre_tune_cents=float(_sim_stem_tun_ct),
                     run_b4_transcribe=True,
                     b4_model_variant=_b4_model_sim,
                     b4_decode_mode=_b4_decode_sim,
@@ -9697,7 +9867,18 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
     # so a single vibrato flute/synth stem can NEVER go rogue (+40 ct) against a 0.0 ct vocal consensus!
     tun_ct_global: float = float(tun_consensus["consensus_ct"]) if tun_consensus["engaged"] else 0.0
     tun_ct_engaged: bool = bool(tun_consensus["engaged"])
-    _stem_ct_str = ", ".join(f"{k}={v:+.1f}ct" for k, v in sorted((tun_consensus.get("by_stem_ct") or {}).items()))
+    pre_tune_cents_by_stem: dict[str, float] = {
+        str(_tr_pt["key"]): _resolve_stem_pre_tune_cents(
+            str(_tr_pt["key"]), tun_ct_global, tun_ct_engaged, tun_consensus,
+            is_bass=("bass" in str(_tr_pt["key"]).lower()),
+        )
+        for _tr_pt in recipe.get("tracks", [])
+        if _tr_pt.get("key")
+    }
+    _stem_ct_str = ", ".join(
+        f"{k}={v:+.1f}ct(pks={(tun_consensus.get('by_stem_peaks') or {}).get(k, 0)}->eff={pre_tune_cents_by_stem.get(k, tun_ct_global if tun_ct_engaged else 0.0):+.1f}ct)"
+        for k, v in sorted((tun_consensus.get("by_stem_ct") or {}).items())
+    )
     print(
         f"  [Layer3-Tuning] Consensus A4 = {tun_consensus['raw_consensus_ct']:+.1f} ct "
         f"(engaged={tun_consensus['engaged']}, vocal={tun_consensus.get('vocal_ct')}ct, "
@@ -10090,6 +10271,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                 only_stems=only_stems_set,
                 tun_ct_global=tun_ct_global,
                 tun_ct_engaged=tun_ct_engaged,
+                tun_consensus=tun_consensus,
                 song_dur_s=song_dur_s,
                 orig_mix_mono=_orig_mix_m_cal,
             )
@@ -10104,6 +10286,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
             orig_mix_mono=_orig_mix_m_cal,
             tun_ct_global=float(tun_ct_global or 0.0),
             tun_ct_engaged=bool(tun_ct_engaged),
+            tun_consensus=tun_consensus,
         )
         # Persist finalized calibrated melodic MIDIs under `out_dir/calibrated_midi/` so future incremental
         # `--only-stems` runs against a copied `out_dir` always anchor cross-stem pruning on exact frozen sibling MIDIs!
@@ -10188,6 +10371,8 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                     _w_arr_s3r = np.vstack([_w_arr_s3r, np.zeros((n_samples - len(_w_arr_s3r), 2))])
                 _dp_s3r = handoff / "stems_dry" / f"{_tk_s3r}.wav"
                 _d_arr_s3r = fx.load_44k(_dp_s3r)[:n_samples] if _dp_s3r.is_file() else None
+                _s3_pre_ct = float(pre_tune_cents_by_stem.get(_tk_s3r, tun_ct_global if tun_ct_engaged else 0.0))
+                _s3_a4_hz = float(440.0 * (2.0 ** (_s3_pre_ct / 1200.0))) if abs(_s3_pre_ct) >= 8.0 else 440.0
                 _rep_s3r = _s3ret_full.retrieve_step3_dry_patch_for_track(
                     tr=_tr_s3r,
                     song_slug=song_slug,
@@ -10197,18 +10382,35 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                     song_dur_s=song_dur_s,
                     ref_dry_st=_d_arr_s3r,
                     orig_mix_mono=_orig_mix_m_cal,
-                    pre_tune_cents=(tun_ct_global if tun_ct_engaged else 0.0),
-                    a4_ref_hz=_full_s3_a4_hz,
+                    pre_tune_cents=_s3_pre_ct,
+                    a4_ref_hz=_s3_a4_hz,
                     sr=RATE,
                     apply_surge_guards_fn=_apply_stage0_surge_guards_to_track,
                     step3_model_variant=str(getattr(args, "step3_model", "h1_v8_step3_factorized")),
                 )
                 if _rep_s3r.get("any_adopted"):
                     _tr_s3r["layers"] = _rep_s3r["updated_layers"]
-                    # Stage 4B-3b Arm 1 (D-E140-2): lock Step 3 adoption against downstream PatchResolve-Stack / AutoEscalate overwrites!
-                    _tr_s3r["step3_patch_locked"] = True
-                    _tr_s3r["auto_resolve_patch"] = False
-                    _tr_s3r["auto_resolve_patch_force"] = False
+                    # Stage 4B-3b Arm 1 (D-E140-2): lock Step 3 adoption against downstream PatchResolve-Stack / AutoEscalate
+                    # overwrites ONLY when adopted span(s) genuinely cleared the strict catalog similarity floor (>= 0.72);
+                    # sub-threshold `__INIT__` rescues (e.g. `0.6828 < 0.72` Uni Saw FB on piano) stay unlocked as soft seeds!
+                    _s3_ad_spans = [
+                        sp for sp in (_rep_s3r.get("spans") or [])
+                        if str(sp.get("decision") or "") == "adopted_step3_patch"
+                    ]
+                    _s3_all_cleared_cat = bool(_s3_ad_spans) and all(
+                        float(sp.get("best_catalog_cos", 0.0)) >= float(sp.get("min_catalog_cos_thresh", 0.72)) - 1e-6
+                        for sp in _s3_ad_spans
+                    )
+                    if _s3_all_cleared_cat:
+                        _tr_s3r["step3_patch_locked"] = True
+                        _tr_s3r["auto_resolve_patch"] = False
+                        _tr_s3r["auto_resolve_patch_force"] = False
+                    else:
+                        print(
+                            f"  [Step3-PatchRet-SoftSeed] {_tk_s3r:24s} | adopted below catalog floor (<0.72 vs __INIT__); "
+                            f"keeping PatchResolve/AutoEscalate unlocked",
+                            flush=True,
+                        )
                     _apply_stage0_surge_guards_to_track(_tr_s3r, _w_arr_s3r, sr=RATE)
                     # Stage 5 Arm 1: Re-sync per-span `tuning_cents` into track calibrated MIDI if Step 3 detected a span-local tape offset!
                     _s3_tsecs = [
@@ -10234,7 +10436,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                         shutil.copy2(_mp_s3r, _s3_mid_dst)
                         amp.sync_midi_tuning_lock(
                             _s3_mid_dst,
-                            float(tun_ct_global if tun_ct_engaged else 0.0),
+                            float(_s3_pre_ct),
                             pb_range_sections=_s3_pbsecs,
                             section_tuning_cents=_s3_tsecs,
                             dur_s=song_dur_s,
@@ -10269,6 +10471,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
             stop_on_reject=bool(getattr(args, "stop_on_reject", False)),
             hybrid_step3_out=hybrid_step3_by_stem,
             pre_tune_cents=(tun_ct_global if tun_ct_engaged else 0.0),
+            pre_tune_cents_by_stem=pre_tune_cents_by_stem,
             b4_model_variant=b4_model_variant,
             b4_decode_mode=b4_decode_mode,
             lock_patches=_lock_patches_flag,
@@ -10308,6 +10511,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                 only_stems=only_stems_set,
                 tun_ct_global=tun_ct_global,
                 tun_ct_engaged=tun_ct_engaged,
+                tun_consensus=tun_consensus,
                 song_dur_s=song_dur_s,
                 orig_mix_mono=_orig_mix_m_off,
             )
@@ -10319,6 +10523,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
             orig_mix_mono=_orig_mix_m_off,
             tun_ct_global=float(tun_ct_global or 0.0),
             tun_ct_engaged=bool(tun_ct_engaged),
+            tun_consensus=tun_consensus,
         )
         # 1. Adaptive Drums
         if drum_cfg:
@@ -12193,7 +12398,7 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                 stem_key=_tk_hb,
                 is_bass=("bass" in _tk_hb.lower()),
                 transpose_st=_tst_hb,
-                pre_tune_cents=(tun_ct_global if tun_ct_engaged else 0.0),
+                pre_tune_cents=float(pre_tune_cents_by_stem.get(_tk_hb, tun_ct_global if tun_ct_engaged else 0.0)),
                 run_b4_transcribe=(not bool(_ns_hb)),
                 b4_model_variant=b4_model_variant,
                 b4_decode_mode=b4_decode_mode,
@@ -12574,6 +12779,42 @@ def _run_unified_handoff_impl(args: argparse.Namespace, shared_pool: ProcessPool
                 "measured": f"min_cos={_dv_h1['min_1s_chroma_cos']:.3f} (P05={_dv_h1['p05_1s_chroma_cos']:.3f}), miss={_dv_h1['missing_tone_events']}, wrong={_dv_h1['wrong_tone_events']}, m2x={_dv_h1['cross_oct_m2_events']} {_dvh1_ex}",
                 "threshold": "1s cos >= 0.72 (P05 >= 0.80), 0 dropped/wrong chord tones, 0 cross-oct M2 on 02_static_filter_eq BEFORE dynamic FX",
             })
+            # Guaranteed deterministic pure-harmonic MIDI-truth probe whenever Dry-VST Gate H1 fails
+            # and AutoSFZ either did not run or did not pass cleanly — separates MIDI truth from VST overtone coloration!
+            _cur_neu = neutral_sfz_h1_by_stem.get(_sk_dv) or {}
+            _cur_neu_ok = bool(_cur_neu.get("passed")) and int(_cur_neu.get("wrong", 0)) == 0 and int(_cur_neu.get("m2x", 0)) == 0
+            if not _cur_neu_ok:
+                try:
+                    _neu_mp = calibrated_midi_map.get(_sk_dv)
+                    if _neu_mp is None:
+                        _tr_neu = next((t for t in recipe.get("tracks", []) if str(t.get("key") or "") == _sk_dv), None)
+                        if _tr_neu and _tr_neu.get("midi"):
+                            _neu_mp = handoff / _tr_neu["midi"]
+                    _neu_ref_st = stems_ref.get(_sk_dv)
+                    if _neu_mp is not None and Path(_neu_mp).is_file() and _neu_ref_st is not None:
+                        _mn_neu_r = amp.parse_midi_notes(Path(_neu_mp))
+                        _mn_neu = _mn_neu_r[0] if isinstance(_mn_neu_r, tuple) else _mn_neu_r
+                        if _mn_neu:
+                            _neu_ct_sk = float(pre_tune_cents_by_stem.get(_sk_dv, tun_ct_global if tun_ct_engaged else 0.0))
+                            _neu_a4_sk = float(440.0 * (2.0 ** (_neu_ct_sk / 1200.0))) if abs(_neu_ct_sk) >= 8.0 else None
+                            # REDUCTION_OK: axis=stereo_to_mono_for_h1_probe | risk=anti_phase_cancel | preserved=matches_worker_dry_vst_audit_mono_input_1to1
+                            _neu_ref_m = np.asarray(_neu_ref_st[:n_samples], dtype=np.float32).mean(axis=1)
+                            _neu_mix_m = np.asarray(orig_mix[:n_samples], dtype=np.float32).mean(axis=1)
+                            _neu_probe = _audit_neutral_harmonic_midi_h1(
+                                _neu_ref_m, _mn_neu, RATE,
+                                ref_mix_mono=_neu_mix_m,
+                                is_bass=("bass" in _sk_dv.lower()),
+                                a4_ref_hz=_neu_a4_sk,
+                            )
+                            neutral_sfz_h1_by_stem[_sk_dv] = _neu_probe
+                            print(
+                                f"  [Neutral-MIDI-H1] {_sk_dv:24s} | {'PASS' if _neu_probe.get('passed') else 'FAIL'} | "
+                                f"minCos={_neu_probe.get('min_cos', 0.0):.3f} P05={_neu_probe.get('p05', 0.0):.3f} "
+                                f"miss={_neu_probe.get('miss', 0)} wrong={_neu_probe.get('wrong', 0)} m2x={_neu_probe.get('m2x', 0)}",
+                                flush=True,
+                            )
+                except Exception as _neu_exc:
+                    print(f"  [Neutral-MIDI-H1] WARN {_sk_dv}: {_neu_exc}", flush=True)
 
     # Anti-Goodhart Post-FX Work-Budget Gate: blocks surgical rescue FX (`P95 |gain_db| > 12 dB` or `smooth_ms < 15 ms`)!
     print("\n=== ANTI-GOODHART POST-FX WORK-BUDGET AUDIT (P95 |GAIN| <= 12.0 dB & SMOOTH >= 15.0 ms) ===", flush=True)
@@ -13696,7 +13937,7 @@ def main() -> None:
         "--step3-model",
         choices=("h1_v8_step3_factorized", "h1_v8_step3_6b"),
         default="h1_v8_step3_6b",
-        help="Stage 6B Arm 1 Step 3 timbre checkpoint selector: 'h1_v8_step3_6b' (default, pitch-register-invariant checkpoint) or 'h1_v8_step3_factorized'",
+        help="Stage 6B Arm 1 Step 3 timbre checkpoint selector: 'h1_v8_step3_6b' (default, 42-song + Electri6ity pitch-register-invariant checkpoint) or 'h1_v8_step3_factorized'",
     )
     ap.add_argument(
         "--lock-patches",

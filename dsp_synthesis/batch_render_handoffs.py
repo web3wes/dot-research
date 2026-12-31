@@ -122,16 +122,30 @@ def restart_rust_host(port: int, proc_ref: list[subprocess.Popen[Any] | None], *
 
 
 def wav_to_flac(src_wav: Path, dst_flac: Path) -> bool:
-    if dst_flac.is_file() and dst_flac.stat().st_size > 1024:
+    if (
+        dst_flac.is_file()
+        and dst_flac.stat().st_size > 1024
+        and src_wav.is_file()
+        and dst_flac.stat().st_mtime >= src_wav.stat().st_mtime
+    ):
         return True
     ff = shutil.which("ffmpeg")
     if not ff:
         return False
+    tmp_flac = dst_flac.with_name(f".{dst_flac.stem}.tmp.flac")
     res = subprocess.run(
-        [ff, "-y", "-i", str(src_wav), "-c:a", "flac", "-compression_level", "8", str(dst_flac), "-loglevel", "error"],
+        [ff, "-y", "-i", str(src_wav), "-c:a", "flac", "-compression_level", "8", str(tmp_flac), "-loglevel", "error"],
         check=False,
     )
-    return res.returncode == 0 and dst_flac.is_file() and dst_flac.stat().st_size > 1024
+    if res.returncode == 0 and tmp_flac.is_file() and tmp_flac.stat().st_size > 1024:
+        tmp_flac.replace(dst_flac)
+        return True
+    try:
+        if tmp_flac.is_file():
+            tmp_flac.unlink()
+    except OSError:
+        pass
+    return False
 
 
 def compact_corpus_audition_dir(aud_dir: Path) -> dict[str, Any]:
@@ -262,6 +276,16 @@ def extract_song_metrics(aud_dir: Path) -> dict[str, Any]:
             out["premaster_h1_m2x"] = h1.get("cross_oct_m2_events")
         except Exception:
             pass
+    hyb_p = aud_dir / "hybrid_step3_audit.json"
+    if hyb_p.is_file():
+        try:
+            hyb = json.loads(hyb_p.read_text(encoding="utf-8"))
+            out["melodic_midi_source"] = hyb.get("melodic_midi_source")
+            out["b4_model_variant"] = hyb.get("b4_model_variant")
+            out["b4_decode_mode"] = hyb.get("b4_decode_mode")
+            out["step3_patch_retrieval_enabled"] = bool(hyb.get("step3_patch_retrieval_enabled", False))
+        except Exception:
+            pass
     return out
 
 
@@ -279,6 +303,11 @@ def main() -> None:
     ap.add_argument("handoffs_root", type=Path, help="Directory containing (or to receive) handoff_<slug>_v6 folders")
     ap.add_argument("--corpus-input-dir", type=Path, default=None, help="Optional folder of source stereo WAVs; runs canonical Stage 0->4b when handoff_<slug>_v6 is missing")
     ap.add_argument("--stage2-cluster-backend", choices=["legacy_clap", "r71_h1_v8", "r71_h1_v8_6b"], default="r71_h1_v8_6b", help="Stage-2 clustering backend when running run_song_pipeline.py (default: r71_h1_v8_6b)")
+    ap.add_argument("--melodic-midi-source", choices=["b4_hygiene", "b4_raw", "legacy"], default="b4_hygiene", help="Melodic MIDI producer for render_handoff.py (default: b4_hygiene)")
+    ap.add_argument("--b4-model", choices=["b4_tier2_zeeman", "b4_tier2_ewald", "b4_sepfree_6b", "b4_da_v3", "b4_frozen"], default="b4_tier2_zeeman", help="B4 checkpoint for render_handoff.py (default: b4_tier2_zeeman)")
+    ap.add_argument("--b4-decode-mode", choices=["v6_survival_bond", "v6_guarded_soft", "v6_default"], default="v6_survival_bond", help="B4 decode mode for render_handoff.py (default: v6_survival_bond)")
+    ap.add_argument("--no-step3-patch-retrieval", action="store_true", help="Disable Step-3 dry-timbre patch retrieval (enabled by default)")
+    ap.add_argument("--step3-model", choices=["h1_v8_step3_6b", "h1_v8_step3_factorized"], default="h1_v8_step3_6b", help="Step-3 dry-timbre checkpoint for render_handoff.py (default: h1_v8_step3_6b)")
     ap.add_argument("--prune-smp-intermediates", action="store_true", help="Delete soul-midi-pipeline/output/<slug> ONLY AFTER handoff_<slug>_v6/manifest.json is verified")
     ap.add_argument("--out-root", type=Path, default=None, help="Optional output directory for auditions_<slug>_unified (default: agent-sound-search)")
     ap.add_argument("--port", type=int, default=8767, help="Private headless Rust host port (default: 8767)")
@@ -350,6 +379,7 @@ def main() -> None:
     print(f"  Python (ASS)  : {py_exe}")
     print(f"  Handoffs root : {h_root} | Out root: {out_root} (free={free_gb(out_root):.2f} GB)")
     print(f"  Zero-recipe   : {args.zero_recipe} | Compact-corpus: {args.compact_corpus} | Prune-SMP: {args.prune_smp_intermediates}")
+    print(f"  Melodic stack : src={args.melodic_midi_source} | b4={args.b4_model} ({args.b4_decode_mode}) | step3={not args.no_step3_patch_retrieval} ({args.step3_model})")
     print(f"  Status file   : {status_path}")
     print("=" * 78, flush=True)
 
@@ -427,14 +457,15 @@ def main() -> None:
                 "--out", str(aud_dir),
                 "--live-host", host_url,
                 "--live-rust-bounce",
-                "--melodic-midi-source", "b4_hygiene",
-                "--b4-model", "b4_tier2_zeeman",
-                "--b4-decode-mode", "v6_survival_bond",
-                "--step3-patch-retrieval",
-                "--step3-model", "h1_v8_step3_6b",
+                "--melodic-midi-source", str(args.melodic_midi_source),
+                "--b4-model", str(args.b4_model),
+                "--b4-decode-mode", str(args.b4_decode_mode),
+                "--step3-model", str(args.step3_model),
                 "--target-lufs", str(args.target_lufs),
                 "--mp3-zip", str(mp3_zip),
             ]
+            if not args.no_step3_patch_retrieval:
+                cmd.append("--step3-patch-retrieval")
             if use_recipe:
                 cmd.extend(["--recipe", str(recipe_p)])
 

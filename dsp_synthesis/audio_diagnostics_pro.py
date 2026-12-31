@@ -2311,6 +2311,7 @@ def estimate_song_consensus_tuning_cents(
         if lead_vox is not None else (None, 0)
     )
     by_stem: dict[str, float] = {}
+    by_stem_peaks: dict[str, int] = {}
     harm_vals: list[float] = []
     all_inst_vals: list[float] = []
     for sk in sorted(wet_stems.keys()):
@@ -2324,6 +2325,7 @@ def estimate_song_consensus_tuning_cents(
         ct_s, n_pks = estimate_audio_a4_offset_cents(wet_stems[sk], sr, f_lo=f_lo, f_hi=f_hi)
         if ct_s is not None and n_pks >= 4:
             by_stem[sk] = ct_s
+            by_stem_peaks[sk] = int(n_pks)
             all_inst_vals.append(ct_s)
             if not is_bass:
                 harm_vals.append(ct_s)
@@ -2359,6 +2361,7 @@ def estimate_song_consensus_tuning_cents(
         "inst_median_ct": inst_med,
         "vocal_minus_inst_ct": round(float(diff_vi), 1) if (vox_ct is not None and inst_med is not None) else None,
         "by_stem_ct": by_stem,
+        "by_stem_peaks": by_stem_peaks,
     }
 
 
@@ -3060,17 +3063,19 @@ def audit_bar_level_harmony_h1(
             warn_reasons_w.append(f"CHROMA_COS_WARN({sim:.2f}<0.88)")
         # Optional MIDI pitch-class presence for dry_mode (pre-EQ raw VST): separates true MIDI chord defects
         # (hallucinated wrong MIDI notes / dropped MIDI chord roots) from natural raw VST acoustic overtones
-        # (e.g. Keyscape D4's 3rd harmonic A5, Surge noise layer, or 3-second natural tine decay before EQ!).
+        # (e.g. Keyscape D4's 3rd harmonic A5, 5th harmonic F#6 = p+28st, Surge noise layer, or tine decay!).
         midi_pcs_win: set[int] | None = None
+        midi_pitches_win: set[int] | None = None
         midi_held_pcs_win: set[int] | None = None
         if dry_mode and midi_notes:
             _wt0 = float(t_offset) + t0
             _wt1 = float(t_offset) + t1
-            midi_pcs_win = {
-                int(mn["pitch"]) % 12
+            midi_pitches_win = {
+                int(mn["pitch"])
                 for mn in midi_notes
                 if float(mn["end"]) > _wt0 - 0.35 and float(mn["start"]) < _wt1 + 0.05
             }
+            midi_pcs_win = {pm % 12 for pm in midi_pitches_win}
             midi_held_pcs_win = {
                 int(mn["pitch"]) % 12
                 for mn in midi_notes
@@ -3100,16 +3105,105 @@ def audit_bar_level_harmony_h1(
         if int(np.sum(mf_p)) >= 2:
             vLp = np.sqrt(np.max(cL_t[:, mf_p], axis=1) + 1e-18)
             relL_adj = vLp / (float(np.max(vLp)) + 1e-12)
-        extra_pcs = [
-            PITCH_NAMES[pc] for pc in range(12)
-            if relR[pc] >= 0.45 and relL[pc] < 0.22 and (relM is None or relM[pc] < 0.30)
-            and (relL_adj is None or relL_adj[pc] < (0.38 if dry_mode else 0.35))
-            and (
-                midi_pcs_win is None
-                or (pc in midi_pcs_win)
-                or (relR[pc] >= 0.48 and ((pc - 7) % 12) not in midi_pcs_win)
-            )
-        ]
+        def _is_verified_quiet_ref_midi_tone(pc_q: int) -> bool:
+            """Return True ONLY if an active MIDI note of pitch-class `pc_q` inside `[t0, t1]` is
+            acoustically verified in `ref_mono` (`L`) as a genuine narrowband tonal fundamental
+            (`flank_snr_db >= 12.0 dB`, `h1_db >= max(-62 dB, pk_db - 24 dB)`, `relL >= 0.06`)
+            inside a coherent (`sim >= 0.85`) chord. Separates quiet real piano/jazz chord voicings
+            from truly absent hallucinated MIDI notes without using density-biased `median(vL)`!"""
+            if (not dry_mode) or (not midi_notes) or (sim < 0.85) or (float(relL[pc_q]) < 0.06):
+                return False
+            import audio_midi_pro as _amp_h1  # noqa: PLC0415
+            _wt0_q = float(t_offset) + t0
+            _wt1_q = float(t_offset) + t1
+            _tun_st_q = float(_ref_a4_ct) / 100.0
+            for _mn_q in midi_notes:
+                _pm_q = int(_mn_q["pitch"])
+                if (_pm_q % 12) != pc_q:
+                    continue
+                _ns_q = float(_mn_q["start"])
+                _ne_q = float(_mn_q["end"])
+                if _ne_q <= _wt0_q + 0.03 or _ns_q >= _wt1_q - 0.03:
+                    continue
+                _ov0 = max(t0, _ns_q - float(t_offset))
+                _ov1 = min(t1, _ne_q - float(t_offset))
+                if _ov1 - _ov0 < 0.04:
+                    continue
+                _h1_q, _snr_q, _pk_q = _amp_h1._nb_own_stem_peak_and_snr_db(
+                    L, int(sr), _pm_q, _ov0, _ov1, _tun_st_q, scan_cents=24.0,
+                )
+                if _snr_q >= 12.0 and _h1_q >= max(-62.0, _pk_q - 24.0):
+                    return True
+            return False
+
+        def _is_octave_resolved_h5_overtone(pc_q: int) -> bool:
+            """Return True ONLY if >= 72% of R's energy in pitch-class `pc_q` over `[t0, t1]` sits at exact
+            physical 5th/10th harmonic pitches (`pm + 28` / `pm + 40`) of an active MIDI note `pm` whose
+            parent pitch-class `(pc_q - 4) % 12` is strongly sounding (`relR >= 0.35`). Never exempts a
+            `+4 st` major-3rd fundamental transpose defect (`pm + 4`, Contract 18)!"""
+            if (not dry_mode) or (not midi_pitches_win) or (midi_pcs_win is None):
+                return False
+            parent_pc = (pc_q - 4) % 12
+            if (parent_pc not in midi_pcs_win) or (float(relR[parent_pc]) < 0.35):
+                return False
+            h5_pitches = {
+                pm + off
+                for pm in midi_pitches_win
+                for off in (28, 40)
+                if ((pm + off) % 12 == pc_q) and (p_lo <= (pm + off) < p_hi)
+            }
+            if not h5_pitches:
+                return False
+            s0_h5 = max(0, int(round(t0 * sr)))
+            s1_h5 = min(len(R), int(round(t1 * sr)))
+            seg_h5 = R[s0_h5:s1_h5]
+            if len(seg_h5) < 512:
+                return False
+            n_h5 = min(n_fft, 1 << int(math.ceil(math.log2(max(1024, len(seg_h5))))))
+            if len(seg_h5) < n_h5:
+                seg_h5 = np.pad(seg_h5, (0, n_h5 - len(seg_h5)), mode="constant")
+            else:
+                seg_h5 = seg_h5[:n_h5]
+            w_h5 = _get_win_h1("hann", n_h5, fftbins=True).astype(np.float32)
+            Z_h5 = _rfft_h1(seg_h5.astype(np.float32) * w_h5)
+            P_h5 = (Z_h5.real * Z_h5.real + Z_h5.imag * Z_h5.imag).astype(np.float64)
+            f_h5 = _rfftfreq_h1(n_h5, 1.0 / float(sr))
+            vf_h5 = (f_h5 >= f_lo_hz) & (f_h5 <= f_hi_hz) & (f_h5 > 1.0)
+            if not np.any(vf_h5):
+                return False
+            mf_h5 = 69.0 + 12.0 * np.log2(f_h5[vf_h5] / _a4_h1)
+            mn_h5 = np.round(mf_h5).astype(int)
+            ic_h5 = (np.abs(mf_h5 - mn_h5) <= 0.38) & (mn_h5 >= p_lo) & (mn_h5 < p_hi) & ((mn_h5 % 12) == pc_q)
+            if not np.any(ic_h5):
+                return False
+            bins_pc = np.where(vf_h5)[0][ic_h5]
+            mids_pc = mn_h5[ic_h5]
+            tot_p = float(np.sum(P_h5[bins_pc]))
+            if tot_p <= 1e-18:
+                return False
+            is_h5_bin = np.isin(mids_pc, list(h5_pitches))
+            h5_p = float(np.sum(P_h5[bins_pc[is_h5_bin]]))
+            return (h5_p / tot_p) >= 0.72
+
+        extra_pcs: list[str] = []
+        for pc in range(12):
+            if not (
+                relR[pc] >= 0.45
+                and relL[pc] < 0.22
+                and (relM is None or relM[pc] < 0.30)
+                and (relL_adj is None or relL_adj[pc] < (0.38 if dry_mode else 0.35))
+            ):
+                continue
+            if midi_pcs_win is not None:
+                if pc in midi_pcs_win:
+                    if _is_verified_quiet_ref_midi_tone(pc):
+                        continue
+                else:
+                    if not (relR[pc] >= 0.48 and ((pc - 7) % 12) not in midi_pcs_win):
+                        continue
+                    if _is_octave_resolved_h5_overtone(pc):
+                        continue
+            extra_pcs.append(PITCH_NAMES[pc])
         if extra_pcs:
             n_extra_tone += len(extra_pcs)
             reasons.append(f"WRONG_TONE({','.join(extra_pcs)})")

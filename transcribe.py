@@ -1227,10 +1227,11 @@ def transcribe_melodic(
         import audio_diagnostics_pro as _adp
 
         mono_det = 0.5 * (wav_st[:, 0] + wav_st[:, 1])
-        a4_hz, _ = _adp.resolve_ref_a4_hz(mono_det, sr, is_bass=bool(is_bass))
-        det_cents = 1200.0 * math.log2(max(float(a4_hz), 100.0) / 440.0)
-        if abs(det_cents) >= 10.0:
-            eff_tune_cents = round(det_cents, 2)
+        f_lo_t, f_hi_t = (36.0, 420.0) if bool(is_bass) else (130.0, 1800.0)
+        det_ct, n_pks_t = _adp.estimate_audio_a4_offset_cents(mono_det, sr, f_lo=f_lo_t, f_hi=f_hi_t)
+        min_pks_t = 6 if bool(is_bass) else 12
+        if det_ct is not None and int(n_pks_t) >= min_pks_t and 8.0 <= abs(float(det_ct)) <= 55.0:
+            eff_tune_cents = round(float(det_ct), 2)
 
     if preloaded is not None:
         model, device, ckpt_path, ckpt_sha = preloaded
