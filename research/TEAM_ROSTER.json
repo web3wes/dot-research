@@ -1,0 +1,43 @@
+{
+  "branch_id": "R71-Branch-G",
+  "swarm_title": "R71-Branch-G Interdisciplinary Research Team",
+  "coordinator_conversation_id": "7a2d7abf-eea4-4b42-b8b9-393c7e461730",
+  "members": {
+    "director": {
+      "role": "Independent Research Director",
+      "conversation_id": "14ab58c2-6b6e-421a-a609-a0e3891389c7",
+      "slash_skill": "/r71-director",
+      "log_path": "R71-Branch-G/branch/DIRECTOR_LOG.md"
+    },
+    "custodian": {
+      "role": "Data Custodian & Blind Evaluator",
+      "conversation_id": "f17a5309-94ee-4553-aa6e-77b3b49a18d8",
+      "slash_skill": "/r71-custodian",
+      "log_path": "R71-Branch-G/branch/CUSTODIAN_PROTOCOL.md"
+    },
+    "musician": {
+      "role": "Musicianship & Orchestration Specialist",
+      "conversation_id": "833eeb15-77b5-4dbe-81a9-95dcd240251a",
+      "slash_skill": "/r71-musician",
+      "log_path": "R71-Branch-G/branch/specialists/musician.md"
+    },
+    "acoustician": {
+      "role": "Instrument Acoustics & Production Specialist",
+      "conversation_id": "371bf949-f555-4b65-868d-bbb72ab9f4f9",
+      "slash_skill": "/r71-acoustician",
+      "log_path": "R71-Branch-G/branch/specialists/acoustician.md"
+    },
+    "perceiver": {
+      "role": "Auditory Perception & CASA Specialist",
+      "conversation_id": "55ba2576-fdf0-49c6-a63e-d5b60392547b",
+      "slash_skill": "/r71-perceiver",
+      "log_path": "R71-Branch-G/branch/specialists/perceiver.md"
+    },
+    "mathematician": {
+      "role": "Mathematical Modeling & Learning Specialist",
+      "conversation_id": "b338310c-53ff-4eda-985f-881d7ba3f228",
+      "slash_skill": "/r71-mathematician",
+      "log_path": "R71-Branch-G/branch/specialists/mathematician.md"
+    }
+  }
+}

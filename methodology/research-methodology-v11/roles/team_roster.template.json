@@ -1,0 +1,57 @@
+{
+  "schema": "research_methodology_v11_team_roster",
+  "project": "REPLACE_WITH_PROJECT_NAME",
+  "mode": "multi_agent_swarm",
+  "e6_two_phase_director": true,
+  "roles": [
+    {
+      "id": "coordinator",
+      "title": "Lead Researcher & Coordinator",
+      "spec": "roles/ROLE_COORDINATOR.md",
+      "write_scope": ["studies/", "HANDOFF.md", "LEARNINGS.md"],
+      "forbidden_paths": ["blind_private/", "DIRECTOR_LOG.md"]
+    },
+    {
+      "id": "director",
+      "title": "Independent Research Director",
+      "spec": "START_DIRECTOR.md",
+      "write_scope": ["DIRECTOR_LOG.md"],
+      "forbidden_paths": ["blind_private/", "studies/"]
+    },
+    {
+      "id": "custodian",
+      "title": "Data Custodian & Blind Evaluator",
+      "spec": "roles/ROLE_CUSTODIAN.md",
+      "write_scope": ["blind_private/", "custody_receipts/"],
+      "forbidden_paths": ["DIRECTOR_LOG.md"]
+    },
+    {
+      "id": "specialist_1",
+      "title": "REPLACE_Mechanism_First_Principles_Specialist",
+      "spec": "roles/ROLE_SPECIALIST_TEMPLATE.md",
+      "write_scope": [],
+      "forbidden_paths": ["blind_private/", "DIRECTOR_LOG.md"]
+    },
+    {
+      "id": "specialist_2",
+      "title": "REPLACE_Mathematical_Statistical_Specialist",
+      "spec": "roles/ROLE_SPECIALIST_TEMPLATE.md",
+      "write_scope": [],
+      "forbidden_paths": ["blind_private/", "DIRECTOR_LOG.md"]
+    },
+    {
+      "id": "specialist_3",
+      "title": "REPLACE_Measurement_Perception_Specialist",
+      "spec": "roles/ROLE_SPECIALIST_TEMPLATE.md",
+      "write_scope": [],
+      "forbidden_paths": ["blind_private/", "DIRECTOR_LOG.md"]
+    },
+    {
+      "id": "specialist_4",
+      "title": "REPLACE_Domain_Practitioner_Specialist",
+      "spec": "roles/ROLE_SPECIALIST_TEMPLATE.md",
+      "write_scope": [],
+      "forbidden_paths": ["blind_private/", "DIRECTOR_LOG.md"]
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "schema": "research_methodology_v11_predictions",
+  "study_id": "STUDY_001",
+  "protocol_path": "studies/STUDY_001/PROTOCOL.md",
+  "protocol_sha256": "REPLACE_WITH_64_HEX_PROTOCOL_SHA",
+  "report_subsets_strictly_separate": true,
+  "scientific": [
+    {
+      "id": "S1-STUDY001-P1",
+      "author": "specialist_1",
+      "hypothesis": "Single-factor mechanism A improves primary metric on target cohort without regressing controls.",
+      "metric_path": "arms.ARM_1.primary_metric_delta",
+      "hit_rule": "delta >= 0.020 and all_safety_gates_pass == true",
+      "partial_rule": "0.005 <= delta < 0.020 and all_safety_gates_pass == true",
+      "falsified_rule": "delta < 0.005 or all_safety_gates_pass == false",
+      "status": "PENDING",
+      "observed": null,
+      "grade": null
+    },
+    {
+      "id": "D-STUDY001-P1",
+      "author": "director",
+      "locked_in_phase1_seal_sha256": "REPLACE_WITH_DIRECTOR_PHASE1_SHA",
+      "hypothesis": "Independent Director prediction locked strictly in Phase 1 before reading team predictions.",
+      "metric_path": "arms.ARM_1.counterexample_cohort_delta",
+      "hit_rule": "delta >= 0.015",
+      "partial_rule": "0.000 < delta < 0.015",
+      "falsified_rule": "delta <= 0.000",
+      "status": "PENDING",
+      "observed": null,
+      "grade": null
+    }
+  ],
+  "custody": [
+    {
+      "id": "C-STUDY001-P1",
+      "author": "custodian",
+      "check": "Zero blind/retired opens, zero audit-hook blocks, exact PRE==POST SHAs, zero skips/nonfinite.",
+      "metric_path": "custody.runtime_clean",
+      "hit_rule": "blind_opened == 0 and retired_opened == 0 and blocked == 0 and sha_pre_eq_post == true and nonfinite == 0 and skips == 0",
+      "falsified_rule": "any violation",
+      "status": "PENDING",
+      "observed": null,
+      "grade": null
+    },
+    {
+      "id": "C-STUDY001-P2",
+      "author": "custodian",
+      "check": "Zero leak hits across all code, JSON outputs, and reports.",
+      "metric_path": "custody.zero_leak_hits",
+      "hit_rule": "leak_hits == 0",
+      "falsified_rule": "leak_hits > 0",
+      "status": "PENDING",
+      "observed": null,
+      "grade": null
+    }
+  ]
+}
