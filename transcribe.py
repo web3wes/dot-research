@@ -2,10 +2,11 @@
 """
 Standalone Audio-to-MIDI Transcriber & Pure-DSP Acoustic Hygiene CLI (`dot-research`).
 
-Runs the 100%-synthetic-trained `B4-DA v3` (`StereoHarmNetV7Universal`, MIDI 21..108,
-exact `c^0` gain invariance and `L <-> R` stereo equivariance) with the G08 living
+Runs our full-parity `b4_tier2_zeeman` (`StereoHarmNetV7Tier2`: `CausalEwald + NoPE + Zeeman-Huginn`,
+MIDI 21..108, exact `c^0` gain invariance and `L <-> R` stereo equivariance) with the G08 living
 survival-threshold sustained-bond decoder (`v6_survival_bond`) and pure-math acoustic
-hygiene (`audio_midi_pro.py`), on CPU or CUDA, with zero commercial DAW/VST dependencies.
+hygiene (`audio_midi_pro.py`), plus optional `--split-stems` / `--split-only` Stages 0..3 per-track
+separation (`r71_h1_v8_6b`), on CPU or CUDA, with zero commercial DAW/VST dependencies.
 
 Usage examples:
   # 1. Polyphonic melodic stem (keys, synth, guitar, strings, vocals, bass):
@@ -30,10 +31,10 @@ Usage examples:
   python transcribe.py stereo_duet.wav -o duet.mid --multi-track
 
 Status:
-  Early research preview. Default weights (`b4_da_pathc_v3_best.pt`, 39.6 MB) were trained
-  exclusively on synthetic + open academic data (0 commercial recordings) and are
-  downloaded automatically on first melodic run from the `v0.1.0-preview` GitHub Release
-  with strict SHA-256 verification.
+  Research preview (`v0.2.0-preview`). Default melodic weights (`b4_tier2_zeeman_best.pt`, 41.1 MB)
+  and Stage-2 timbre weights (`r71_h1_v8_6b`) are downloaded automatically on demand from GitHub
+  Release `v0.2.0-preview` with strict SHA-256 verification (a 100%-synthetic baseline is also
+  available via `--model b4_da_v3`).
 """
 from __future__ import annotations
 

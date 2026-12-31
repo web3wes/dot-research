@@ -89,8 +89,8 @@ def main() -> None:
     ap.add_argument(
         "--stage2-cluster-backend",
         choices=["legacy_clap", "r71_h1_v8", "r71_h1_v8_6b"],
-        default="legacy_clap",
-        help="Stage-2 clustering backend: legacy_clap (Music-CLAP/CLAPSep), frozen r71_h1_v8, or Stage 6B clean r71_h1_v8_6b",
+        default="r71_h1_v8_6b",
+        help="Stage-2 clustering backend: r71_h1_v8_6b (default, Stage 6B pitch-register-invariant 64-D dry timbre), frozen r71_h1_v8, or legacy_clap",
     )
     ap.add_argument("--bpm", type=float, default=None, help="Optional manual BPM override for Stage 4")
     ap.add_argument("--key", type=str, default=None, help="Optional manual key override (e.g. 'Bb minor') for Stage 4")

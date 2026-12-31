@@ -7,8 +7,13 @@ sibling-repo dependencies, auto-downloading verified weights from GitHub Release
 """
 from __future__ import annotations
 
+import atexit
 import gc
+import json
 import math
+import os
+import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -44,6 +49,34 @@ SR_DEFAULT = 44100
 HOP_S = 0.010
 
 _SINGLETON: Optional["_StandaloneR71TimbreEngine"] = None
+_WORKER_PROC: Optional[subprocess.Popen] = None
+_WORKER_PATHS: Optional[Tuple[str, str]] = None
+
+
+def _write_frame(stream: Any, header: Dict[str, Any], payload: bytes = b"") -> None:
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    stream.write(struct.pack("<II", len(hb), len(payload)))
+    stream.write(hb)
+    if payload:
+        stream.write(payload)
+    stream.flush()
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise EOFError(f"Unexpected EOF from R71 Stage-2 worker ({len(buf)}/{n} bytes)")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_frame(stream: Any) -> Tuple[Dict[str, Any], bytes]:
+    hdr_len, pay_len = struct.unpack("<II", _read_exact(stream, 8))
+    header = json.loads(_read_exact(stream, hdr_len).decode("utf-8"))
+    payload = _read_exact(stream, pay_len) if pay_len > 0 else b""
+    return header, payload
 
 
 def _estimate_dominant_pitch_midi_stereo(seg_st: np.ndarray, sr: int) -> int:
@@ -74,7 +107,13 @@ def _estimate_dominant_pitch_midi_stereo(seg_st: np.ndarray, sr: int) -> int:
 class _StandaloneR71TimbreEngine:
     """Loads `B4-DA v3` + frozen `H1_V8B_ADJ` core + `H1_V8_STEP3_6B` (or `v1.0`) for Stage-2 window timbre."""
 
-    def __init__(self, device: Optional[torch.device] = None) -> None:
+    def __init__(
+        self,
+        device: Optional[torch.device] = None,
+        *,
+        b4_explicit: Optional[str] = None,
+        core_explicit: Optional[str] = None,
+    ) -> None:
         import os as _os
 
         force_dev = _os.environ.get("DOT_FORCE_DEVICE", "").strip().lower()
@@ -93,7 +132,7 @@ class _StandaloneR71TimbreEngine:
         from h1_v8_step3_heads import StereoHarmNetV8Step3
 
         # 1. B4-DA v3 note anchor model (`39.6 MB`, 100% synthetic)
-        b4_path, self.b4_sha = resolve_model_asset("b4_da_v3")
+        b4_path, self.b4_sha = resolve_model_asset("b4_da_v3", explicit_path=b4_explicit)
         b4_ck = torch.load(str(b4_path), map_location="cpu", weights_only=False)
         self.b4_model = StereoHarmNetV7Universal(
             d_model=int(b4_ck.get("d_model", 256)),
@@ -111,7 +150,7 @@ class _StandaloneR71TimbreEngine:
         del b4_ck
 
         # 2. Frozen Stage 3.2A core (`h1_v8b_adj_best.pt`) + Step-3 timbre head wrapper
-        core_path, self.core_sha = resolve_model_asset("h1_v8b_adj")
+        core_path, self.core_sha = resolve_model_asset("h1_v8b_adj", explicit_path=core_explicit)
         self.v10_model = StereoHarmNetV8Step3(
             core_ckpt_path=core_path,
             sr=SR_DEFAULT,
@@ -127,11 +166,11 @@ class _StandaloneR71TimbreEngine:
         self._step3_states: Dict[str, Dict[str, torch.Tensor]] = {}
         self._step3_shas: Dict[str, str] = {}
 
-    def _select_step3(self, variant: str) -> Tuple[str, str]:
+    def _select_step3(self, variant: str, explicit_path: Optional[str] = None) -> Tuple[str, str]:
         v = str(variant or "h1_v8_step3_6b").strip().lower()
         key = "h1_v8_step3_6b" if v == "h1_v8_step3_6b" else "h1_v8_step3_v10"
         if key not in self._step3_states:
-            p, sha = resolve_model_asset(key)
+            p, sha = resolve_model_asset(key, explicit_path=explicit_path)
             ck = torch.load(str(p), map_location="cpu", weights_only=False)
             sd_raw = ck.get("step3_state", ck.get("model_state", ck)) if isinstance(ck, dict) else ck
             self._step3_states[key] = {
@@ -367,10 +406,11 @@ class _StandaloneR71TimbreEngine:
         sr: int = SR_DEFAULT,
         b4_decode_mode: str = "v6_guarded_soft",
         step3_model_variant: str = "h1_v8_step3_6b",
+        step3_explicit: Optional[str] = None,
         macro_window_s: float = 36.0,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        active_s3, active_sha = self._select_step3(step3_model_variant)
+        active_s3, active_sha = self._select_step3(step3_model_variant, explicit_path=step3_explicit)
         x = np.asarray(wav_stereo, dtype=np.float32)
         if x.ndim == 1:
             x = np.column_stack([x, x])
@@ -507,6 +547,66 @@ def verify_frozen_r71_pins() -> Dict[str, Any]:
     return {"ok": True, "n_verified": 6, "mode": "standalone_dot_research"}
 
 
+def _stop_worker() -> None:
+    global _WORKER_PROC, _WORKER_PATHS
+    proc = _WORKER_PROC
+    _WORKER_PROC = None
+    _WORKER_PATHS = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None and proc.stdin is not None:
+            try:
+                _write_frame(proc.stdin, {"cmd": "shutdown"})
+            except Exception:
+                pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        proc.wait(timeout=5.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
+
+
+def _ensure_worker(b4_path: Path, core_path: Path) -> subprocess.Popen:
+    global _WORKER_PROC, _WORKER_PATHS
+    key_paths = (str(b4_path), str(core_path))
+    if _WORKER_PROC is not None and _WORKER_PROC.poll() is None and _WORKER_PATHS == key_paths:
+        return _WORKER_PROC
+    _stop_worker()
+    env = dict(os.environ)
+    env["DOT_R71_B4_PATH"] = str(b4_path)
+    env["DOT_R71_CORE_PATH"] = str(core_path)
+    proc = subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,
+        env=env,
+        bufsize=0,
+    )
+    assert proc.stdout is not None
+    try:
+        ready, _ = _read_frame(proc.stdout)
+        if not ready.get("ok", False):
+            raise RuntimeError(f"R71 Stage-2 worker failed startup: {ready}")
+    except Exception:
+        _WORKER_PROC = proc
+        _stop_worker()
+        raise
+    _WORKER_PROC = proc
+    _WORKER_PATHS = key_paths
+    return proc
+
+
+atexit.register(_stop_worker)
+
+
 def extract_window_timbre_embeddings_r71(
     wav_stereo: np.ndarray,
     window_bounds: Sequence[Sequence[float]],
@@ -517,23 +617,122 @@ def extract_window_timbre_embeddings_r71(
     step3_model_variant: str = "h1_v8_step3_6b",
     macro_window_s: float = 36.0,
 ) -> Dict[str, Any]:
-    global _SINGLETON
-    if _SINGLETON is None:
-        _SINGLETON = _StandaloneR71TimbreEngine()
-    return _SINGLETON.extract_window_timbre(
-        wav_stereo,
-        window_bounds,
-        sr=sr,
-        b4_decode_mode=b4_decode_mode,
-        step3_model_variant=step3_model_variant,
-        macro_window_s=macro_window_s,
-    )
+    """Run Stage-2 R71 timbre extraction in an isolated child worker so `offline_guard_v126` never touches the parent process."""
+    v = str(step3_model_variant or "h1_v8_step3_6b").strip().lower()
+    s3_key = "h1_v8_step3_6b" if v == "h1_v8_step3_6b" else "h1_v8_step3_v10"
+    # Resolve & SHA-256 verify checkpoints in the parent BEFORE spawning the isolated worker
+    b4_path, _ = resolve_model_asset("b4_da_v3")
+    core_path, _ = resolve_model_asset("h1_v8b_adj")
+    s3_path, _ = resolve_model_asset(s3_key)
+
+    x = np.asarray(wav_stereo, dtype=np.float32)
+    if x.ndim == 1:
+        x = np.column_stack([x, x])
+    elif x.shape[1] == 1:
+        x = np.repeat(x, 2, axis=1)
+    elif x.shape[1] > 2:
+        x = x[:, :2]
+    x = np.ascontiguousarray(x, dtype=np.float32)
+
+    proc = _ensure_worker(b4_path, core_path)
+    assert proc.stdin is not None and proc.stdout is not None
+    req = {
+        "cmd": "extract",
+        "n_samples": int(x.shape[0]),
+        "sr": int(sr),
+        "window_bounds": [[float(wb[0]), float(wb[1])] for wb in window_bounds],
+        "b4_decode_mode": str(b4_decode_mode),
+        "step3_model_variant": str(step3_model_variant),
+        "step3_ckpt_path": str(s3_path),
+        "macro_window_s": float(macro_window_s),
+    }
+    _write_frame(proc.stdin, req, x.tobytes())
+    resp, pay = _read_frame(proc.stdout)
+    if not resp.get("ok", False):
+        raise RuntimeError(f"R71 Stage-2 worker error: {resp.get('error', 'unknown')}")
+
+    n_wins = int(resp["n_wins"])
+    embs_nbytes = n_wins * 64 * 4
+    embs = np.frombuffer(pay[:embs_nbytes], dtype=np.float32).reshape(n_wins, 64).copy()
+    valid = np.frombuffer(pay[embs_nbytes : embs_nbytes + n_wins], dtype=np.uint8).astype(bool).copy()
+    return {
+        "ok": True,
+        "embs": embs,
+        "valid_mask": valid,
+        "step3_model_variant": resp.get("step3_model_variant", s3_key),
+        "step3_ckpt_sha256": resp.get("step3_ckpt_sha256", ""),
+        "n_b4_events": int(resp.get("n_b4_events", 0)),
+        "wall_s": float(resp.get("wall_s", 0.0)),
+    }
 
 
 def release_hybrid_bridge() -> None:
     global _SINGLETON
+    _stop_worker()
     if _SINGLETON is not None:
         _SINGLETON = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _worker_main() -> int:
+    """Persistent isolated worker loop (keeps `offline_guard_v126` & VRAM strictly inside child process)."""
+    stdin_b = sys.stdin.buffer
+    stdout_b = sys.stdout.buffer
+    # Redirect stray print() calls inside imported study modules to stderr so stdout stays binary-clean!
+    sys.stdout = sys.stderr
+    try:
+        b4_env = os.environ.get("DOT_R71_B4_PATH") or None
+        core_env = os.environ.get("DOT_R71_CORE_PATH") or None
+        eng = _StandaloneR71TimbreEngine(b4_explicit=b4_env, core_explicit=core_env)
+        _write_frame(stdout_b, {"ok": True, "device": str(eng.device)})
+    except Exception as exc:
+        _write_frame(stdout_b, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+
+    while True:
+        try:
+            req, pay = _read_frame(stdin_b)
+        except EOFError:
+            break
+        cmd = req.get("cmd")
+        if cmd == "shutdown":
+            break
+        if cmd != "extract":
+            _write_frame(stdout_b, {"ok": False, "error": f"Unknown cmd: {cmd!r}"})
+            continue
+        try:
+            n_s = int(req["n_samples"])
+            wav_st = np.frombuffer(pay, dtype=np.float32).reshape(n_s, 2).copy()
+            out = eng.extract_window_timbre(
+                wav_st,
+                req["window_bounds"],
+                sr=int(req.get("sr", SR_DEFAULT)),
+                b4_decode_mode=str(req.get("b4_decode_mode", "v6_guarded_soft")),
+                step3_model_variant=str(req.get("step3_model_variant", "h1_v8_step3_6b")),
+                step3_explicit=req.get("step3_ckpt_path"),
+                macro_window_s=float(req.get("macro_window_s", 36.0)),
+            )
+            embs = np.ascontiguousarray(out["embs"], dtype=np.float32)
+            valid = np.ascontiguousarray(out["valid_mask"], dtype=np.uint8)
+            _write_frame(
+                stdout_b,
+                {
+                    "ok": True,
+                    "n_wins": int(embs.shape[0]),
+                    "step3_model_variant": out.get("step3_model_variant", ""),
+                    "step3_ckpt_sha256": out.get("step3_ckpt_sha256", ""),
+                    "n_b4_events": int(out.get("n_b4_events", 0)),
+                    "wall_s": float(out.get("wall_s", 0.0)),
+                },
+                embs.tobytes() + valid.tobytes(),
+            )
+        except Exception as exc:
+            _write_frame(stdout_b, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+    return 0
+
+
+if __name__ == "__main__":
+    if "--worker" in sys.argv:
+        raise SystemExit(_worker_main())

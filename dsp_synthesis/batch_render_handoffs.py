@@ -427,6 +427,11 @@ def main() -> None:
                 "--out", str(aud_dir),
                 "--live-host", host_url,
                 "--live-rust-bounce",
+                "--melodic-midi-source", "b4_hygiene",
+                "--b4-model", "b4_tier2_zeeman",
+                "--b4-decode-mode", "v6_survival_bond",
+                "--step3-patch-retrieval",
+                "--step3-model", "h1_v8_step3_6b",
                 "--target-lufs", str(args.target_lufs),
                 "--mp3-zip", str(mp3_zip),
             ]

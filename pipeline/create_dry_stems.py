@@ -13,7 +13,7 @@ import soundfile as sf
 import librosa
 from audio_separator.separator import Separator
 
-ROOT = Path("/Users/wes/.gemini/antigravity/scratch/soul-midi-pipeline")
+ROOT = Path(__file__).resolve().parent
 MODELS_DIR = ROOT / "models" / "audio_separator"
 
 MODEL_DEECHO = "UVR-DeEcho-DeReverb.pth"

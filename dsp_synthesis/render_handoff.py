@@ -13672,20 +13672,20 @@ def main() -> None:
     ap.add_argument(
         "--melodic-midi-source",
         choices=("legacy", "b4_raw", "b4_hygiene"),
-        default="legacy",
-        help="Melodic MIDI producer: 'legacy' (Arm 0 handoff MIDI), 'b4_raw' (Arm 1 raw B4+Step3), or 'b4_hygiene' (Arm 1 B4+Step3 with pure-acoustic tail/bass hygiene)",
+        default="b4_hygiene",
+        help="Melodic MIDI producer: 'b4_hygiene' (default, B4 Tier-2 Zeeman + pure-acoustic hygiene), 'b4_raw', or 'legacy' (Arm 0 ablation only)",
     )
     ap.add_argument(
         "--b4-model",
         choices=("b4_frozen", "b4_da_v3", "b4_sepfree_6b", "b4_tier2_ewald", "b4_tier2_zeeman"),
-        default="b4_frozen",
-        help="B4 checkpoint selector: 'b4_frozen' (eb40b75e), 'b4_da_v3' (Stage 4A 1c523eb2), 'b4_sepfree_6b' (Stage 6B Arm 3), 'b4_tier2_ewald' (Tier 2 CausalEwald+NoPE), or 'b4_tier2_zeeman' (Tier 2 Ewald+Zeeman-Huginn)",
+        default="b4_tier2_zeeman",
+        help="B4 checkpoint selector: 'b4_tier2_zeeman' (default, Tier 2 Ewald+Zeeman-Huginn), 'b4_tier2_ewald', 'b4_sepfree_6b', 'b4_da_v3', or 'b4_frozen'",
     )
     ap.add_argument(
         "--b4-decode-mode",
         choices=("v6_default", "v6_guarded_soft", "v6_survival_bond"),
-        default="v6_default",
-        help="B4 decoder mode: 'v6_default' (DECODE_PARAMS_V6), 'v6_guarded_soft' (Stage 4B-1b), or 'v6_survival_bond' (G08 living survival-threshold sustained bond + harmonic-echo exclusion)",
+        default="v6_survival_bond",
+        help="B4 decoder mode: 'v6_survival_bond' (default, G08 living survival-threshold sustained bond + harmonic-echo exclusion), 'v6_guarded_soft', or 'v6_default'",
     )
     ap.add_argument(
         "--step3-patch-retrieval",
@@ -13695,8 +13695,8 @@ def main() -> None:
     ap.add_argument(
         "--step3-model",
         choices=("h1_v8_step3_factorized", "h1_v8_step3_6b"),
-        default="h1_v8_step3_factorized",
-        help="Stage 6B Arm 1 Step 3 timbre checkpoint selector: 'h1_v8_step3_factorized' (byte-frozen 8e5db1fb) or 'h1_v8_step3_6b' (42-song + Electri6ity pitch-register-invariant checkpoint)",
+        default="h1_v8_step3_6b",
+        help="Stage 6B Arm 1 Step 3 timbre checkpoint selector: 'h1_v8_step3_6b' (default, pitch-register-invariant checkpoint) or 'h1_v8_step3_factorized'",
     )
     ap.add_argument(
         "--lock-patches",

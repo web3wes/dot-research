@@ -1,7 +1,7 @@
 """Build a 100% self-contained, verified handoff package for a downstream instrument/audio-rendering agent.
 
 Output directory:
-  /Users/wes/.gemini/antigravity/scratch/soul-midi-pipeline/handoff_drop_the_pin_v6/
+  <PIPELINE_ROOT>/handoff_drop_the_pin_v6/
 """
 
 from __future__ import annotations

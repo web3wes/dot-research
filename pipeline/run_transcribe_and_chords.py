@@ -12,7 +12,7 @@ import librosa
 import pretty_midi
 import torch
 
-ROOT = Path("/Users/wes/.gemini/antigravity/scratch/soul-midi-pipeline")
+ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = ROOT / "output"
 MT3_DIR = ROOT / "models" / "mt3_checkpoints"
 os.environ["MT3_CHECKPOINT_DIR"] = str(MT3_DIR)
