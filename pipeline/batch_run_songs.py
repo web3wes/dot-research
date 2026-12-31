@@ -155,7 +155,7 @@ def main() -> None:
 
         if args.with_render:
             ass_root = ROOT.parent / "agent-sound-search"
-            songgen_py = Path(r"C:\ai_models\.venv_songgen\Scripts\python.exe")
+            songgen_py = Path(r"<PYTHON_VENV>/python")
             ass_py = str(songgen_py) if songgen_py.is_file() else (
                 str(ass_root / ".venv" / "Scripts" / "python.exe") if (ass_root / ".venv" / "Scripts" / "python.exe").is_file() else py_exe
             )

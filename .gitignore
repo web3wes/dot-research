@@ -1,71 +1,23 @@
-# =============================================================================
-# dot-research .gitignore (Strict Custody, Binary & Secret Exclusion)
-# =============================================================================
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
 
-# 1. Audio, MIDI, model weights, dense arrays, & archives
+# Downloaded model weights & local audio/MIDI outputs
+models/*.pt
+models/*.pth
+models/*.ckpt
 *.wav
-*.WAV
 *.flac
 *.mp3
-*.ogg
-*.m4a
-*.aif
-*.aiff
 *.mid
 *.midi
-*.pt
-*.pth
-*.ckpt
-*.onnx
-*.safetensors
-*.npy
-*.npz
-*.bin
-*.zip
-*.tar
-*.gz
-*.7z
 
-# 2. Proprietary VST / sampler states, presets, & catalogs
-*.vst3
-*.vststate
-*.fxp
-*.fxb
-*.nki
-*.nkm
-*.prt_key
-*.sf2
-*.sfz
-*catalog*.json
-*catalog*.json.gz
+# Rust build artifacts
+rust_host/target/
 
-# 3. Private blind-evaluation custody partitions
-custodian_private/
-**/custodian_private/
-external_eval/
-**/external_eval/
-pairing.json
-composition.json
-*private_seal*.json
-
-# 4. Secrets, credentials, & local runtime caches
-.env
-.env.*
-*.pem
-*.key
-*.p12
-*.pfx
-*secret*.json
-*credential*.json
-__pycache__/
-**/__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-target/
-*.log
-.work_*/
-auditions_*/
-handoff_*/
+# OS / editor artifacts
 .DS_Store
 Thumbs.db

@@ -6,7 +6,7 @@ Self-contained dual-environment module:
     Synthesizes diverse Surge XT `__INIT__` clips across multiprocessing workers, extracts
     104-dim phase-aware acoustic features + 14 normalized Surge XT parameters, and saves
     `data/surge_inverse_dataset.npz`.
-  - `--train` (runs in `C:/ai_models/.venv_songgen` with PyTorch + CUDA RTX 5070 Ti):
+  - `--train` (runs in `<PYTHON_VENV>` with PyTorch + CUDA RTX 5070 Ti):
     Trains a 3-block Residual-MLP (`104 -> 384 -> ResBlock(384)x3 -> 192 -> 14 -> Sigmoid`)
     with LayerNorm, SiLU, Dropout(0.08), AdamW, CosineAnnealingLR, SmoothL1Loss, plus
     regularized Mahalanobis + whitened-L2 OOD distribution statistics, and saves

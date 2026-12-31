@@ -39,7 +39,7 @@ ASS_ROOT = Path(__file__).resolve().parent
 DOT_ROOT = ASS_ROOT.parent
 SMP_ROOT = DOT_ROOT / "soul-midi-pipeline"
 HOST_EXE = DOT_ROOT / "stem-desk-host" / "target" / "release" / "stem-desk-host.exe"
-SONGGEN_PY = Path(r"C:\ai_models\.venv_songgen\Scripts\python.exe")
+SONGGEN_PY = Path(r"<PYTHON_VENV>/python")
 AUDIO_EXTS = {".wav", ".flac", ".aif", ".aiff", ".mp3", ".m4a", ".ogg"}
 
 

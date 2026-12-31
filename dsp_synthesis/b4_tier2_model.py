@@ -28,7 +28,11 @@ sys.dont_write_bytecode = True
 
 ASS_ROOT = Path(__file__).resolve().parent
 DOT_ROOT = ASS_ROOT.parent
-_R71 = DOT_ROOT / "R71-Branch-G" / "branch" / "studies"
+_R71 = (
+    DOT_ROOT / "research" / "studies"
+    if (DOT_ROOT / "research" / "studies").is_dir()
+    else DOT_ROOT / "R71-Branch-G" / "branch" / "studies"
+)
 for _d in (
     ASS_ROOT,
     _R71 / "G06_H1_v7_real_stems_universal",

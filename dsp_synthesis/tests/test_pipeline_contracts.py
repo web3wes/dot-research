@@ -7,7 +7,7 @@ one-sided gates, broadband MIDI noise bursts, OOM full-song copies) are caught
 BEFORE launching any full-song render.
 
 Usage:
-    C:\\ai_models\\.venv_songgen\\Scripts\\python.exe agent-sound-search\\tests\\test_pipeline_contracts.py
+    <PYTHON_VENV>/python agent-sound-search\\tests\\test_pipeline_contracts.py
 """
 from __future__ import annotations
 

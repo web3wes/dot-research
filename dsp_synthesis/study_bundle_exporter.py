@@ -523,7 +523,7 @@ def start_vocal_expr_prefetch(
     manifest: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Run Whisper + SOFA + torchfcpe + WavLM on lead + ALL backing vocals sequentially in one background thread during Mastering."""
-    songgen_py = Path(r"C:\ai_models\.venv_songgen\Scripts\python.exe")
+    songgen_py = Path(r"<PYTHON_VENV>/python")
     vox_pro_script = Path(__file__).resolve().parent / "vocal_expression_pro.py"
     if not (songgen_py.is_file() and vox_pro_script.is_file()):
         return None
@@ -970,7 +970,7 @@ def export_study_bundle(
     # BOTH lead vocals AND EVERY sub-split backing vocal track (`backing_vocal_adlib`, `backing_vocal_chops`,
     # `backing_vocal_harmony_choir`, etc.)! Monophonic vocals get FCPE neural MIDI pitch lock; polyphonic
     # harmony choirs preserve all simultaneous chord voices verbatim while attaching word/phoneme alignment!
-    songgen_py = Path(r"C:\ai_models\.venv_songgen\Scripts\python.exe")
+    songgen_py = Path(r"<PYTHON_VENV>/python")
     vox_pro_script = Path(__file__).resolve().parent / "vocal_expression_pro.py"
     mert_style_rel: str | None = None
     song_lyrics_combined_rel: str | None = None

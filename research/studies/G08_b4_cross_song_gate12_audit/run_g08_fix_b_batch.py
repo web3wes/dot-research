@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 DOT_ROOT = Path(__file__).resolve().parents[4]
 ASS_ROOT = DOT_ROOT / "agent-sound-search"
 SMP_ROOT = DOT_ROOT / "soul-midi-pipeline"
-PY = r"C:\ai_models\.venv_songgen\Scripts\python.exe"
+PY = r"<PYTHON_VENV>/python"
 RH = str(ASS_ROOT / "render_handoff.py")
 HOST_URL = "http://127.0.0.1:8767"
 
