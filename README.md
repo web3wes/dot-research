@@ -114,7 +114,7 @@ All checkpoints are strictly `float32` neural weights auto-downloaded on demand 
 
 | Research Area | Core Method / Physics | Code & Docs |
 |---|---|---|
-| **Standalone Transcription & Split CLI** | Stem-in→MIDI-out (`B4-DA v3` + `v6_survival_bond` + acoustic hygiene) OR full-song `--split-stems` / `--split-only` per-track WAV stems + per-track MIDI | [`transcribe.py`](transcribe.py), [`requirements.txt`](requirements.txt), [`requirements-full.txt`](requirements-full.txt) |
+| **Standalone Transcription & Split CLI** | Stem-in→MIDI-out (`b4_tier2_zeeman` default + `v6_survival_bond` + acoustic hygiene; `b4_da_v3` clean synthetic option) OR full-song `--split-stems` / `--split-only` per-track WAV stems + per-track MIDI | [`transcribe.py`](transcribe.py), [`requirements.txt`](requirements.txt), [`requirements-full.txt`](requirements-full.txt) |
 | **Methodology & Blind Governance (`v11`)** | Evidence preservation, perceptual synthesis, blind custody guards, E6 governance checks, calibration tools | [`methodology/research-methodology-v11/`](methodology/research-methodology-v11/) |
 | **Research Trajectory & Learnings** | Cumulative catalog of hits, falsifications, retired directions (`G01`–`G08`), and cross-song zero-recipe audits | [`research/LEARNINGS.md`](research/LEARNINGS.md), [`research/RESEARCH_SNAPSHOT.md`](research/RESEARCH_SNAPSHOT.md), [`research/G08_RESEARCH_RECORD.md`](research/G08_RESEARCH_RECORD.md) |
 | **Exact Separable 2D JTFS + 7-Fiber Residuals** | Separable batched 2D Joint Time–Frequency Scattering (`1.06e-7` parity vs. brute-force 2D `ifft2`, `8–23x` faster) capturing causal attack sharpness & modulation texture | [`dsp_synthesis/acoustic_fiber_jtfs.py`](dsp_synthesis/acoustic_fiber_jtfs.py) |
@@ -177,7 +177,7 @@ dot-research/
 
 ## Honest Current Limits & Open Research Problems
 
-- **Preview Model Scope (`B4-DA v3`):** Trained purely on synthetic + open academic data; generalizes strongly on clean and FX-wet isolated stems (`M50 = 0.914`), while heavily chorused real analog synths (`±30 ct` stereo chorus), high-register formant-inverted horns (`F6+`), dense unseparated full mixes, and sub-`A0` (`< MIDI 21`) sub-bass remain active work ahead of our official beta.
+- **Preview Model Scope (`b4_tier2_zeeman` / `b4_da_v3`):** Both the default `b4_tier2_zeeman` (`CausalEwald + NoPE + Zeeman-Huginn`) and the 100%-synthetic `b4_da_v3` baseline (`ProdReal M50 = 0.914`) generalize strongly on clean and FX-wet isolated stems, while heavily chorused real analog synths (`±30 ct` stereo chorus), high-register formant-inverted horns (`F6+`), dense unseparated full mixes, and sub-`A0` (`< MIDI 21`) sub-bass remain active work ahead of our official beta.
 - **Heavily Chorused Polyphonic Beds (`±30 ct` stereo chorus):** Pure Hann-DFT `+50 ct` saddle-valley pruning removes most unimodal split-bin ghosts while preserving real `Maj7`/`add9` rubs, but onset-simultaneous neural decoder ghosts inside dense chorused stereo pads remain an active research frontier.
 - **Out-of-Catalog Acoustic Timbres:** Multi-pitch source–filter wavetable deconvolution closes much of the gap for resonant/formant-inverted leads (e.g., Harmon-muted brass) when no catalog preset exists, but non-stationary breath/reed attack transients and transient-rich electronic drums remain open for generative/controllable synthesis.
 - **Varispeed / Tape-Detuned Boundary Quantization:** Songs pitched near `±50 ct` off `A4 = 440 Hz` benefit from `--auto-tune` or `--tune-cents` before neural inference.
