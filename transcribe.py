@@ -11,16 +11,22 @@ Usage examples:
   # 1. Polyphonic melodic stem (keys, synth, guitar, strings, vocals, bass):
   python transcribe.py my_keys_stem.wav -o out.mid
 
-  # 2. Bass stem (adds bass pluck-lock & monophonic hygiene):
+  # 2. Full song -> per-track separated WAV stems (wet/dry/fx) + per-track MIDI + combined DAW MIDI:
+  python transcribe.py full_song.mp3 --split-stems -o out_song/
+
+  # 3. Full song -> per-track separated WAV stems ONLY (skip MIDI transcription):
+  python transcribe.py full_song.mp3 --split-only -o out_song/
+
+  # 4. Bass stem (adds bass pluck-lock & monophonic hygiene):
   python transcribe.py my_bass_stem.wav -o bass.mid --is-bass
 
-  # 3. Drum stem (pure-DSP multi-band GM drum onset transcription, no PyTorch needed):
+  # 5. Drum stem (pure-DSP multi-band GM drum onset transcription, no PyTorch needed):
   python transcribe.py my_drums_stem.wav -o drums.mid --mode drums
 
-  # 4. Clean/verify any existing MIDI against its reference audio (no PyTorch needed):
+  # 6. Clean/verify any existing MIDI against its reference audio (no PyTorch needed):
   python transcribe.py my_stem.wav --clean-only --in-mid raw.mid -o clean.mid
 
-  # 5. Multi-track instrument clustering from stereo panning + timbre embeddings:
+  # 7. Multi-track instrument clustering from stereo panning + timbre embeddings:
   python transcribe.py stereo_duet.wav -o duet.mid --multi-track
 
 Status:
@@ -33,9 +39,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -48,6 +58,7 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parent
 DSP_DIR = REPO_ROOT / "dsp_synthesis"
+PIPELINE_DIR = REPO_ROOT / "pipeline"
 STUDIES_DIR = REPO_ROOT / "research" / "studies"
 
 for _p in (
@@ -65,17 +76,22 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
+from model_registry import MODEL_REGISTRY, default_cache_dir as _default_cache_dir, resolve_model_asset, sha256_file as _sha256_file
+
 SR_MODEL = 44100
 HOP_S = 0.010
 MIDI_LO = 21
 N_KEYS = 88
 
-DEFAULT_CKPT_NAME = "b4_da_pathc_v3_best.pt"
-DEFAULT_CKPT_URL = (
-    "https://github.com/web3wes/dot-research/releases/download/"
-    "v0.1.0-preview/b4_da_pathc_v3_best.pt"
-)
-DEFAULT_CKPT_SHA256 = "1c523eb2ad6534eecabe85e29c93134bbfa146d415ecc51ee93c18fb2f8ba824"
+MODEL_ALIASES: Dict[str, str] = {
+    "tier2_zeeman": "b4_tier2_zeeman",
+    "b4_tier2_zeeman": "b4_tier2_zeeman",
+    "sepfree_6b": "b4_sepfree_6b",
+    "b4_sepfree_6b": "b4_sepfree_6b",
+    "b4_da_v3": "b4_da_v3",
+    "da_v3": "b4_da_v3",
+}
+DEFAULT_MODEL_KEY = "b4_tier2_zeeman"
 
 # Stage 4B-1b guarded soft-attack / swell thresholds (0 phantom FPs on reverb rests,
 # sidechain pump rebounds, and noise percussion controls).
@@ -98,102 +114,15 @@ GUARDED_SOFT_DECODE_CFG: Dict[str, Any] = {
 }
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _default_cache_dir() -> Path:
-    env_override = os.environ.get("DOT_RESEARCH_CACHE")
-    if env_override:
-        return Path(env_override).expanduser()
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    if xdg:
-        return Path(xdg).expanduser() / "dot-research"
-    return Path.home() / ".cache" / "dot-research"
-
-
 def resolve_checkpoint(
     checkpoint_arg: Optional[str],
     *,
-    release_url: str = DEFAULT_CKPT_URL,
-    expected_sha256: str = DEFAULT_CKPT_SHA256,
+    model_key: str = DEFAULT_MODEL_KEY,
     skip_sha_check: bool = False,
 ) -> Tuple[Path, str]:
-    """Return `(local_checkpoint_path, sha256)`, downloading from GitHub Releases if needed."""
-    if checkpoint_arg:
-        p = Path(checkpoint_arg).expanduser().resolve()
-        if not p.is_file():
-            raise FileNotFoundError(f"Checkpoint not found: {p}")
-        return p, _sha256_file(p)
-
-    local_cand = REPO_ROOT / "models" / DEFAULT_CKPT_NAME
-    if local_cand.is_file():
-        sha = _sha256_file(local_cand)
-        if skip_sha_check or sha == expected_sha256:
-            return local_cand, sha
-
-    cache_path = _default_cache_dir() / "models" / DEFAULT_CKPT_NAME
-    if cache_path.is_file():
-        sha = _sha256_file(cache_path)
-        if skip_sha_check or sha == expected_sha256:
-            return cache_path, sha
-        print(
-            f"[dot-research] Cached checkpoint SHA mismatch ({sha[:12]}... != {expected_sha256[:12]}...); re-downloading.",
-            file=sys.stderr,
-        )
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cache_path.with_suffix(".pt.part")
-    print(f"[dot-research] Downloading preview weights ({DEFAULT_CKPT_NAME}, ~39.6 MB)...", file=sys.stderr)
-    print(f"  URL: {release_url}", file=sys.stderr)
-
-    req = urllib.request.Request(
-        release_url,
-        headers={"User-Agent": "dot-research-transcribe/0.1.0-preview"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp, tmp_path.open("wb") as out_f:
-            total = int(resp.headers.get("Content-Length") or 0)
-            downloaded = 0
-            last_pct = -1
-            while True:
-                buf = resp.read(1 << 18)
-                if not buf:
-                    break
-                out_f.write(buf)
-                downloaded += len(buf)
-                if total > 0:
-                    pct = int((100 * downloaded) // total)
-                    if pct >= last_pct + 20 or pct == 100:
-                        print(f"  ... {pct}% ({downloaded / 1e6:.1f} / {total / 1e6:.1f} MB)", file=sys.stderr)
-                        last_pct = pct
-    except (urllib.error.URLError, OSError) as exc:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Failed to download default checkpoint from {release_url}: {exc}\n"
-            f"You can also download `{DEFAULT_CKPT_NAME}` manually and pass `--checkpoint /path/to/{DEFAULT_CKPT_NAME}`."
-        ) from exc
-
-    sha = _sha256_file(tmp_path)
-    if (not skip_sha_check) and expected_sha256 and sha != expected_sha256:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Downloaded checkpoint failed SHA-256 verification!\n"
-            f"  Expected: {expected_sha256}\n"
-            f"  Actual:   {sha}"
-        )
-
-    tmp_path.replace(cache_path)
-    print(f"[dot-research] Verified SHA-256 ({sha[:16]}...) -> {cache_path}", file=sys.stderr)
-    return cache_path, sha
+    """Return `(local_checkpoint_path, sha256)`, downloading from GitHub Release `v0.2.0-preview` if needed."""
+    canon_key = MODEL_ALIASES.get(str(model_key or DEFAULT_MODEL_KEY).strip().lower(), DEFAULT_MODEL_KEY)
+    return resolve_model_asset(canon_key, explicit_path=checkpoint_arg, skip_sha_check=skip_sha_check)
 
 
 def load_stereo_audio(audio_path: Path, target_sr: int = SR_MODEL) -> Tuple[np.ndarray, int, int]:
@@ -1101,46 +1030,25 @@ def _write_multitrack_midi(
     return len(by_tid)
 
 
-def transcribe_melodic(
-    audio_path: Path,
-    out_midi: Path,
-    *,
-    checkpoint: Optional[str] = None,
+def _load_b4_model(
+    checkpoint: Optional[str],
     device_str: str = "auto",
-    decode_mode: str = "v6_survival_bond",
-    is_bass: bool = False,
-    tune_cents: float = 0.0,
-    auto_tune: bool = False,
-    apply_hygiene: bool = True,
-    calibrate_velocities: bool = True,
-    multi_track: bool = False,
-    tempo_bpm: float = 120.0,
+    *,
+    model_key: str = DEFAULT_MODEL_KEY,
     skip_sha_check: bool = False,
-) -> Dict[str, Any]:
-    t0 = time.perf_counter()
+) -> Tuple[Any, Any, Path, str]:
     import torch
-    from h1_v6_model import decode_v6_probs
     from h1_v7_model import StereoHarmNetV7Universal
 
-    wav_st, sr, orig_ch = load_stereo_audio(audio_path, target_sr=SR_MODEL)
-    dur_s = float(wav_st.shape[0]) / float(sr)
-
-    eff_tune_cents = float(tune_cents)
-    if auto_tune and abs(eff_tune_cents) < 1e-6:
-        import audio_diagnostics_pro as _adp
-
-        mono_det = 0.5 * (wav_st[:, 0] + wav_st[:, 1])
-        a4_hz, _ = _adp.resolve_ref_a4_hz(mono_det, sr, is_bass=bool(is_bass))
-        det_cents = 1200.0 * math.log2(max(float(a4_hz), 100.0) / 440.0)
-        if abs(det_cents) >= 10.0:
-            eff_tune_cents = round(det_cents, 2)
-
-    ckpt_path, ckpt_sha = resolve_checkpoint(checkpoint, skip_sha_check=skip_sha_check)
-
+    ckpt_path, ckpt_sha = resolve_checkpoint(
+        checkpoint, model_key=model_key, skip_sha_check=skip_sha_check
+    )
     if device_str == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(device_str)
+    if device.type == "cpu" and hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.enabled = False
 
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     if isinstance(ck, dict) and "tier2_cfg" in ck:
@@ -1158,13 +1066,31 @@ def transcribe_melodic(
             n_emb_sym=n_emb_sym,
             n_emb_anti=n_emb_anti,
             sr=SR_MODEL,
-        ).to(device).eval()
+        )
         sd = ck["model_state"] if isinstance(ck, dict) and "model_state" in ck else ck
         model.load_state_dict(sd, strict=True)
+        if device.type != "cpu":
+            model = model.to(device)
+        model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
     del ck
+    return model, device, ckpt_path, ckpt_sha
 
+
+def _run_b4_events_on_stereo(
+    model: Any,
+    device: Any,
+    wav_st: np.ndarray,
+    *,
+    decode_mode: str = "v6_survival_bond",
+    multi_track: bool = False,
+    eff_tune_cents: float = 0.0,
+) -> Tuple[List[Dict[str, Any]], int, float]:
+    """Run B4 inference + macro-window stitching on a `44.1 kHz` stereo array -> `(events, n_windows, r_tune)`."""
+    from h1_v6_model import decode_v6_probs
+
+    dur_s = float(wav_st.shape[0]) / float(SR_MODEL)
     wav_nn, r_tune = _resample_for_tuning(wav_st, eff_tune_cents)
 
     def _run_seg(seg_arr: np.ndarray) -> List[Dict[str, Any]]:
@@ -1230,6 +1156,97 @@ def transcribe_melodic(
             ev["onset_s"] = max(0.0, float(ev["onset_s"]) / r_tune)
             ev["offset_s"] = min(dur_s, max(float(ev["onset_s"]) + 0.04, float(ev["offset_s"]) / r_tune))
 
+    return events, n_windows, r_tune
+
+
+def _delegate_sub_f1_bass_notes(
+    audio_path: Path,
+    b4_notes: List[Dict[str, Any]],
+    wav_st: np.ndarray,
+    sr: int,
+    *,
+    tune_cents: float = 0.0,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Delegate ultra-low `< MIDI 29` (`22–43.6 Hz`) bass notes to Layer-4 `transcribe_bass_pro` + pure-acoustic verification."""
+    import audio_midi_pro as _amp
+    import hybrid_b4_step3_bridge as _hb
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="dot_subf1_") as td:
+            tmp_mid = Path(td) / "bass_pro.mid"
+            _amp.transcribe_bass_pro(audio_path, midi_out=tmp_mid, p_min=17, p_max=48, recover_bends=False)
+            if not tmp_mid.is_file():
+                return b4_notes, {"kept_lt29": 0, "promoted_lt29_oct": 0, "dropped_lt29_sub": 0, "dropped_lt29_silent": 0}
+            bass_all, _, _ = _amp.parse_midi_notes(tmp_mid)
+    except Exception:
+        return b4_notes, {"kept_lt29": 0, "promoted_lt29_oct": 0, "dropped_lt29_sub": 0, "dropped_lt29_silent": 0}
+
+    lt29_cands = [n for n in bass_all if int(n["pitch"]) < 29]
+    if not lt29_cands:
+        return b4_notes, {"kept_lt29": 0, "promoted_lt29_oct": 0, "dropped_lt29_sub": 0, "dropped_lt29_silent": 0}
+
+    b4_ge29 = [n for n in b4_notes if int(n["pitch"]) >= 29]
+    verified_lt29, stats = _hb.verify_legacy_lt29_bass_notes(
+        lt29_cands, b4_ge29, wav_st, sr=sr, pre_tune_cents=tune_cents
+    )
+    if not verified_lt29:
+        return b4_notes, stats
+    merged = list(b4_ge29) + list(verified_lt29)
+    merged.sort(key=lambda z: (float(z["start"]), int(z["pitch"])))
+    return merged, stats
+
+
+def transcribe_melodic(
+    audio_path: Path,
+    out_midi: Path,
+    *,
+    checkpoint: Optional[str] = None,
+    model_key: str = DEFAULT_MODEL_KEY,
+    device_str: str = "auto",
+    decode_mode: str = "v6_survival_bond",
+    is_bass: bool = False,
+    tune_cents: float = 0.0,
+    auto_tune: bool = False,
+    apply_hygiene: bool = True,
+    calibrate_velocities: bool = True,
+    multi_track: bool = False,
+    tempo_bpm: float = 120.0,
+    skip_sha_check: bool = False,
+    preloaded: Optional[Tuple[Any, Any, Path, str]] = None,
+    sepfree_parent_events: Optional[Sequence[Dict[str, Any]]] = None,
+    sepfree_other_sibling_refs: Optional[Sequence[np.ndarray]] = None,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+
+    wav_st, sr, orig_ch = load_stereo_audio(audio_path, target_sr=SR_MODEL)
+    dur_s = float(wav_st.shape[0]) / float(sr)
+
+    eff_tune_cents = float(tune_cents)
+    if auto_tune and abs(eff_tune_cents) < 1e-6:
+        import audio_diagnostics_pro as _adp
+
+        mono_det = 0.5 * (wav_st[:, 0] + wav_st[:, 1])
+        a4_hz, _ = _adp.resolve_ref_a4_hz(mono_det, sr, is_bass=bool(is_bass))
+        det_cents = 1200.0 * math.log2(max(float(a4_hz), 100.0) / 440.0)
+        if abs(det_cents) >= 10.0:
+            eff_tune_cents = round(det_cents, 2)
+
+    if preloaded is not None:
+        model, device, ckpt_path, ckpt_sha = preloaded
+    else:
+        model, device, ckpt_path, ckpt_sha = _load_b4_model(
+            checkpoint, device_str=device_str, model_key=model_key, skip_sha_check=skip_sha_check
+        )
+
+    events, n_windows, _r_tune = _run_b4_events_on_stereo(
+        model,
+        device,
+        wav_st,
+        decode_mode=decode_mode,
+        multi_track=multi_track,
+        eff_tune_cents=eff_tune_cents,
+    )
+
     if multi_track:
         n_tracks = _write_multitrack_midi(events, out_midi, tempo_bpm=tempo_bpm)
         return {
@@ -1259,6 +1276,29 @@ def transcribe_melodic(
         }
         for ev in events
     ]
+
+    # Separator-free unsplit-parent cross-verification (recovers chord tones notched out by Stage-2 splitting)
+    parent_reconcile_stats: Dict[str, int] = {}
+    if (not is_bass) and sepfree_parent_events:
+        import hybrid_b4_step3_bridge as _hb
+
+        notes_daw, parent_reconcile_stats = _hb.reconcile_sibling_notes_with_sepfree_parent(
+            notes_daw,
+            sepfree_parent_events,
+            wav_st,
+            sepfree_other_sibling_refs or (),
+            sr=sr,
+            pre_tune_cents=eff_tune_cents,
+            default_vel=88,
+        )
+
+    # Layer-4 sub-F1 (< MIDI 29, 22..43 Hz) bass delegation + acoustic verification
+    lt29_stats: Dict[str, int] = {}
+    if is_bass and apply_hygiene:
+        notes_daw, lt29_stats = _delegate_sub_f1_bass_notes(
+            audio_path, notes_daw, wav_st, sr, tune_cents=eff_tune_cents
+        )
+
     hyg = _apply_acoustic_hygiene_and_velocities(
         notes_daw,
         wav_st,
@@ -1285,6 +1325,8 @@ def transcribe_melodic(
         "is_bass": bool(is_bass),
         "tune_cents": eff_tune_cents,
         "n_macro_windows": n_windows,
+        "parent_reconcile_stats": parent_reconcile_stats,
+        "sub_f1_lt29_stats": lt29_stats,
         **hyg,
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
@@ -1405,6 +1447,527 @@ def transcribe_drums(
     }
 
 
+def transcribe_drum_piece(
+    audio_path: Path,
+    out_midi: Path,
+    piece: str,
+    *,
+    tempo_bpm: float = 120.0,
+) -> Dict[str, Any]:
+    """Pure-DSP onset transcriber for an already-separated single drum piece (`kick`, `snare`, `toms`, `hh`, `crash`, `ride`, `residual`)."""
+    t0 = time.perf_counter()
+    import audio_midi_pro as _amp
+
+    wav_st, sr, orig_ch = load_stereo_audio(audio_path, target_sr=SR_MODEL)
+    dur_s = float(wav_st.shape[0]) / float(sr)
+    mono = 0.5 * (wav_st[:, 0] + wav_st[:, 1])
+    # REDUCTION_OK: axis=phase_cancel_guard_rms | risk=hard_panned_or_inverted_drum_mono_cancel | preserved=falls_back_to_unsummed_channel_L_when_out_of_phase
+    mono_rms = float(np.sqrt(np.mean(mono * mono) + 1e-18))
+    # REDUCTION_OK: axis=phase_cancel_guard_rms | risk=stereo_energy_reference | preserved=separate_LR_preserved_in_wav_st
+    st_rms = float(np.sqrt(0.5 * np.mean(wav_st ** 2) + 1e-18))
+    if mono_rms < 0.25 * st_rms:
+        mono = wav_st[:, 0]
+
+    pc = str(piece or "residual").strip().lower()
+    cfg_map: Dict[str, Dict[str, Any]] = {
+        "kick": {"bp_lo": 32.0, "bp_hi": 180.0, "min_gap_ms": 80.0, "rel_floor_db": 22.0, "rise_db_min": 3.8, "anti_ripple_ms": 110.0, "dur": 0.12},
+        "snare": {"bp_lo": 150.0, "bp_hi": 6500.0, "min_gap_ms": 70.0, "rel_floor_db": 24.0, "rise_db_min": 3.6, "anti_ripple_ms": 90.0, "dur": 0.14},
+        "toms": {"bp_lo": 75.0, "bp_hi": 650.0, "min_gap_ms": 85.0, "rel_floor_db": 22.0, "rise_db_min": 3.8, "anti_ripple_ms": 110.0, "dur": 0.18},
+        "hh": {"bp_lo": 4500.0, "bp_hi": 16000.0, "min_gap_ms": 48.0, "rel_floor_db": 26.0, "rise_db_min": 3.2, "env_win_ms": 8.0, "dur": 0.08},
+        "crash": {"bp_lo": 2500.0, "bp_hi": 16000.0, "min_gap_ms": 220.0, "rel_floor_db": 20.0, "rise_db_min": 4.2, "anti_ripple_ms": 240.0, "dur": 0.45},
+        "ride": {"bp_lo": 2800.0, "bp_hi": 16000.0, "min_gap_ms": 65.0, "rel_floor_db": 24.0, "rise_db_min": 3.2, "env_win_ms": 8.0, "dur": 0.22},
+        "residual": {"bp_lo": 200.0, "bp_hi": 14000.0, "min_gap_ms": 65.0, "rel_floor_db": 24.0, "rise_db_min": 3.8, "env_win_ms": 8.0, "dur": 0.10},
+    }
+    cfg = cfg_map.get(pc, cfg_map["residual"])
+    hits = _amp._detect_drum_hits_clean(
+        mono,
+        sr,
+        bp_lo=float(cfg["bp_lo"]),
+        bp_hi=float(cfg["bp_hi"]),
+        min_gap_ms=float(cfg["min_gap_ms"]),
+        rel_floor_db=float(cfg["rel_floor_db"]),
+        rise_db_min=float(cfg["rise_db_min"]),
+        env_win_ms=float(cfg.get("env_win_ms", 10.0)),
+        anti_ripple_ms=float(cfg.get("anti_ripple_ms", 0.0)),
+    )
+
+    notes: List[Dict[str, Any]] = []
+    for h in hits:
+        if pc == "kick":
+            gm = 36
+            dur_n = 0.12
+        elif pc == "snare":
+            gm = 39 if (h["cent"] > 1850.0 and h["tonality"] < 9.0) else 38
+            dur_n = 0.14
+        elif pc == "toms":
+            dom = float(h["dom_hz"])
+            gm = 41 if dom < 120.0 else (45 if dom < 185.0 else 48)
+            dur_n = 0.18
+        elif pc == "hh":
+            is_open = h["tail_ratio"] >= 0.42
+            gm = 46 if is_open else 42
+            dur_n = 0.28 if is_open else 0.07
+        elif pc == "crash":
+            gm = 49
+            dur_n = 0.45
+        elif pc == "ride":
+            gm = 51
+            dur_n = 0.22
+        else:
+            gm = 70 if h["cent"] > 4500.0 else (39 if h["cent"] > 1200.0 else 56)
+            dur_n = 0.10
+        notes.append({
+            "pitch": gm,
+            "start": float(h["t"]),
+            "end": min(dur_s, float(h["t"]) + dur_n),
+            "vel": int(h["vel"]),
+        })
+
+    notes.sort(key=lambda z: (z["start"], z["pitch"]))
+    tempo_us = int(round(60_000_000.0 / max(20.0, float(tempo_bpm))))
+    _amp.write_midi_notes(out_midi, notes, tempo=tempo_us, channel=9, backup_orig=False)
+    return {
+        "mode": f"drum_piece:{pc}",
+        "piece": pc,
+        "input": str(audio_path),
+        "output": str(out_midi),
+        "duration_s": round(dur_s, 3),
+        "sr": sr,
+        "orig_channels": orig_ch,
+        "notes_final": len(notes),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _merge_midis_to_multitrack(
+    track_specs: Sequence[Tuple[str, Path, bool]],
+    out_midi: Path,
+    *,
+    tempo_bpm: float = 120.0,
+    tpb: int = 480,
+) -> int:
+    """Combine multiple per-stem MIDIs into a single DAW-ready Type-1 multi-track `.mid` file.
+
+    `track_specs`: list of `(track_name, midi_path, is_drum)`.
+    """
+    import audio_midi_pro as _amp
+
+    tempo_us = int(round(60_000_000.0 / max(20.0, float(tempo_bpm))))
+    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+    meta_tr = mido.MidiTrack()
+    meta_tr.append(mido.MetaMessage("set_tempo", tempo=tempo_us, time=0))
+    meta_tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta_tr)
+
+    def sec_to_tick(t_s: float) -> int:
+        return max(0, int(round(mido.second2tick(max(0.0, float(t_s)), tpb, tempo_us))))
+
+    mel_ch_idx = 0
+    written = 0
+    for tr_name, mid_p, is_drum in track_specs:
+        if not mid_p.is_file():
+            continue
+        notes, _, _ = _amp.parse_midi_notes(mid_p)
+        if not notes:
+            continue
+        if is_drum:
+            ch = 9
+        else:
+            ch = mel_ch_idx if mel_ch_idx < 9 else ((mel_ch_idx + 1) % 16)
+            if ch == 9:
+                ch = 10
+            mel_ch_idx += 1
+
+        tr = mido.MidiTrack()
+        tr.append(mido.MetaMessage("track_name", name=str(tr_name), time=0))
+        msgs: List[Tuple[int, int, mido.Message]] = []
+        for n in sorted(notes, key=lambda z: (float(z["start"]), int(z["pitch"]))):
+            p = int(np.clip(int(round(n["pitch"])), 0, 127))
+            v = int(np.clip(int(round(n.get("vel", 88))), 1, 127))
+            st_tk = sec_to_tick(float(n["start"]))
+            en_tk = max(st_tk + 1, sec_to_tick(max(float(n["end"]), float(n["start"]) + 0.03)))
+            msgs.append((st_tk, 1, mido.Message("note_on", channel=ch, note=p, velocity=v, time=0)))
+            msgs.append((en_tk, 0, mido.Message("note_off", channel=ch, note=p, velocity=0, time=0)))
+        msgs.sort(key=lambda x: (x[0], x[1]))
+        prev_tk = 0
+        for tk, _, msg in msgs:
+            msg.time = max(0, tk - prev_tk)
+            tr.append(msg)
+            prev_tk = tk
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        mid.tracks.append(tr)
+        written += 1
+
+    out_midi.parent.mkdir(parents=True, exist_ok=True)
+    mid.save(str(out_midi))
+    return written
+
+
+def _check_split_dependencies() -> None:
+    required = [
+        ("audio_separator", "audio-separator"),
+        ("librosa", "librosa"),
+        ("sklearn", "scikit-learn"),
+        ("soxr", "soxr"),
+    ]
+    missing = [pip_name for mod_name, pip_name in required if importlib.util.find_spec(mod_name) is None]
+    if missing:
+        raise RuntimeError(
+            f"Missing stem-separation dependencies: {', '.join(missing)}\n"
+            f"Install full separation + transcription support with:\n"
+            f"  pip install -r requirements-full.txt"
+        )
+
+
+def run_stage0_3_split(
+    audio_path: Path,
+    out_dir: Path,
+    *,
+    device_str: str = "auto",
+    stage2_backend: str = "r71_h1_v8_6b",
+    no_auto_split: bool = False,
+    keep_work: bool = False,
+) -> Tuple[Path, Path, Path, Path, Optional[Path]]:
+    """Run Stages 0..3 (`BS-RoFormer-SW` 6-stem -> per-piece DrumSep + Karaoke vocals -> Stage-2 `r71_h1_v8_6b` per-track harmonic split -> Stage-3 drying).
+
+    Returns `(manifest_path, stems_wet_dir, stems_dry_dir, stems_fx_dir, drums_unsplit_path)`.
+    """
+    _check_split_dependencies()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", audio_path.stem).strip("_").lower() or "song"
+
+    work_dir = out_dir / "_pipeline_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    env["DOT_WORK_DIR"] = str(work_dir.resolve())
+    if "DOT_MODELS_DIR" not in env:
+        local_sep = PIPELINE_DIR / "models" / "audio_separator"
+        if local_sep.is_dir() and any(local_sep.iterdir()):
+            env["DOT_MODELS_DIR"] = str((PIPELINE_DIR / "models").resolve())
+        else:
+            env["DOT_MODELS_DIR"] = str((_default_cache_dir() / "models").resolve())
+    if device_str == "cpu":
+        env["DOT_FORCE_DEVICE"] = "cpu"
+
+    cmd = [
+        sys.executable,
+        "-B",
+        str(PIPELINE_DIR / "run_song_pipeline.py"),
+        str(audio_path),
+        "--name",
+        slug,
+        "--from-stage",
+        "0",
+        "--stop-after-stage",
+        "3",
+        "--stage2-cluster-backend",
+        str(stage2_backend),
+    ]
+    if no_auto_split:
+        cmd.append("--no-auto-split")
+
+    print(
+        f"[dot-research] Running Stages 0->3 per-track stem separation on {audio_path.name} "
+        f"(stage2_backend={stage2_backend})...",
+        flush=True,
+    )
+    proc = subprocess.run(cmd, cwd=str(PIPELINE_DIR), env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Stages 0->3 stem separation failed with exit code {proc.returncode}.")
+
+    song_out = work_dir / "output" / slug
+    deep_dir = song_out / "deep_split"
+    src_manifest = deep_dir / "stage2_3_manifest.json"
+    if not src_manifest.is_file():
+        raise FileNotFoundError(f"Expected Stage 2/3 manifest missing: {src_manifest}")
+
+    stems_wet = out_dir / "stems_wet"
+    stems_dry = out_dir / "stems_dry"
+    stems_fx = out_dir / "stems_fx_only"
+    for dst, src in (
+        (stems_wet, deep_dir / "full_wet_stems"),
+        (stems_dry, deep_dir / "full_dry_stems"),
+        (stems_fx, deep_dir / "full_fx_only_stems"),
+    ):
+        if dst.exists():
+            shutil.rmtree(dst)
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            dst.mkdir(parents=True, exist_ok=True)
+
+    # Preserve Stage-0 unsplit drums.wav for cross-stem bleed-subtracted drum verification (`transcribe_drums_pro`)
+    drums_unsplit_dst: Optional[Path] = None
+    src_drums_unsplit = song_out / "stems" / "drums.wav"
+    if src_drums_unsplit.is_file():
+        unsplit_dir = out_dir / "stems_unsplit"
+        unsplit_dir.mkdir(parents=True, exist_ok=True)
+        drums_unsplit_dst = unsplit_dir / "drums.wav"
+        shutil.copy2(src_drums_unsplit, drums_unsplit_dst)
+
+    dst_manifest = out_dir / "stage2_3_manifest.json"
+    shutil.copy2(src_manifest, dst_manifest)
+
+    if not keep_work:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    return dst_manifest, stems_wet, stems_dry, stems_fx, drums_unsplit_dst
+
+
+_DRUM_PIECE_GM_MAP: Dict[str, set] = {
+    "kick": {36},
+    "snare": {37, 38, 39, 40},
+    "toms": {41, 43, 45, 47, 48, 50},
+    "hh": {42, 44, 46},
+    "crash": {49, 55, 57},
+    "ride": {51, 53, 59},
+}
+
+
+def transcribe_from_manifest(
+    manifest_path: Path,
+    out_dir: Path,
+    *,
+    stems_wet_dir: Optional[Path] = None,
+    stems_dry_dir: Optional[Path] = None,
+    drums_unsplit_path: Optional[Path] = None,
+    checkpoint: Optional[str] = None,
+    model_key: str = DEFAULT_MODEL_KEY,
+    device_str: str = "auto",
+    decode_mode: str = "v6_survival_bond",
+    tune_cents: float = 0.0,
+    auto_tune: bool = False,
+    apply_hygiene: bool = True,
+    calibrate_velocities: bool = True,
+    transcribe_dry: bool = False,
+    skip_vocals: bool = False,
+    tempo_bpm: float = 120.0,
+    skip_sha_check: bool = False,
+) -> Dict[str, Any]:
+    """Transcribe every per-track stem in `stage2_3_manifest.json` with full internal parity:
+    1. Cross-stem Wiener bleed-subtracted drum transcription (`audio_midi_pro.transcribe_drums_pro`).
+    2. Unsplit-parent separator-free chord reconciliation (`reconcile_sibling_notes_with_sepfree_parent`)
+       for every Stage-2 parent (`other`, `guitar`, `piano`) split into >= 2 sibling stems.
+    3. `b4_tier2_zeeman` (`v6_survival_bond`) + Layer-4 `< MIDI 29` sub-bass delegation + pure-math acoustic hygiene.
+    4. Exports per-track `midi/<cname>.mid`, `00_drums_combined.mid`, `00_all_tracks.mid`, and `song_report.json`.
+    """
+    t0 = time.perf_counter()
+    import audio_midi_pro as _amp
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    base_dir = manifest_path.parent
+    wet_dir = stems_wet_dir or (base_dir / "stems_wet" if (base_dir / "stems_wet").is_dir() else base_dir / "full_wet_stems")
+    dry_dir = stems_dry_dir or (base_dir / "stems_dry" if (base_dir / "stems_dry").is_dir() else base_dir / "full_dry_stems")
+    if drums_unsplit_path is None:
+        cand_du = base_dir / "stems_unsplit" / "drums.wav"
+        if cand_du.is_file():
+            drums_unsplit_path = cand_du
+
+    midi_dir = out_dir / "midi"
+    midi_dir.mkdir(parents=True, exist_ok=True)
+    tempo_us = int(round(60_000_000.0 / max(20.0, float(tempo_bpm))))
+
+    stems_list: List[Dict[str, Any]] = list(manifest.get("stems") or [])
+    drum_stems = [s for s in stems_list if str(s.get("category") or "").lower() == "drum"]
+    melodic_stems = [s for s in stems_list if str(s.get("category") or "").lower() != "drum"]
+
+    need_melodic = any(not (skip_vocals and str(s.get("category") or "").lower() == "vocal") for s in melodic_stems)
+    preloaded = (
+        _load_b4_model(checkpoint, device_str=device_str, model_key=model_key, skip_sha_check=skip_sha_check)
+        if need_melodic
+        else None
+    )
+
+    stem_reports: List[Dict[str, Any]] = []
+    all_track_specs: List[Tuple[str, Path, bool]] = []
+    total_notes = 0
+
+    # ---- 1. Cross-stem bleed-subtracted drum transcription (`transcribe_drums_pro`) ----
+    drums_combined_path: Optional[Path] = None
+    drums_pro_report: Dict[str, Any] = {}
+    if drum_stems:
+        drums_combined_path = out_dir / "00_drums_combined.mid"
+        pro_notes_all: List[Dict[str, Any]] = []
+        used_drums_pro = False
+        try:
+            drums_pro_report = _amp.transcribe_drums_pro(
+                wet_dir,
+                midi_out=drums_combined_path,
+                dry_dir=(dry_dir if dry_dir.is_dir() else None),
+                drums_unsplit_path=drums_unsplit_path,
+                bpm=(float(tempo_bpm) if float(tempo_bpm) != 120.0 else None),
+                backup_orig=False,
+            )
+            if drums_combined_path.is_file():
+                pro_notes_all, _, _ = _amp.parse_midi_notes(drums_combined_path)
+                used_drums_pro = True
+        except Exception as exc:
+            drums_pro_report = {"fallback_reason": f"{type(exc).__name__}: {exc}"}
+
+        residual_notes_extra: List[Dict[str, Any]] = []
+        for st in drum_stems:
+            cname = str(st.get("cname") or Path(str(st.get("wet_file", "drum.wav"))).stem)
+            piece = str(st.get("drum_piece") or st.get("slug") or cname).lower()
+            wet_p = wet_dir / str(st.get("wet_file") or f"{cname}.wav")
+            dry_p = dry_dir / str(st.get("dry_file") or f"{cname}.wav")
+            src_wav = wet_p if wet_p.is_file() else dry_p
+            if not src_wav.is_file():
+                stem_reports.append({"cname": cname, "category": "drum", "skipped": f"missing_wav:{src_wav}"})
+                continue
+            out_mid = midi_dir / f"{cname}.mid"
+            if used_drums_pro and piece in _DRUM_PIECE_GM_MAP:
+                gm_set = _DRUM_PIECE_GM_MAP[piece]
+                piece_notes = [n for n in pro_notes_all if int(n["pitch"]) in gm_set]
+                _amp.write_midi_notes(out_mid, piece_notes, tempo=tempo_us, channel=9, backup_orig=False)
+                rep = {
+                    "mode": f"transcribe_drums_pro:{piece}",
+                    "piece": piece,
+                    "input": str(src_wav),
+                    "output": str(out_mid),
+                    "notes_final": len(piece_notes),
+                    "elapsed_s": 0.0,
+                }
+            else:
+                rep = transcribe_drum_piece(src_wav, out_mid, piece=piece, tempo_bpm=tempo_bpm)
+                p_notes, _, _ = _amp.parse_midi_notes(out_mid)
+                if used_drums_pro:
+                    residual_notes_extra.extend(p_notes)
+                else:
+                    pro_notes_all.extend(p_notes)
+            total_notes += int(rep.get("notes_final", 0))
+            stem_reports.append({"cname": cname, "category": "drum", "role": st.get("role"), **rep})
+            all_track_specs.append((cname, out_mid, True))
+            print(f"  [stem] {cname:28s} (drum   ) -> {rep.get('notes_final', 0):4d} notes", flush=True)
+
+        if (not used_drums_pro) or residual_notes_extra:
+            merged_drums = list(pro_notes_all) + list(residual_notes_extra)
+            merged_drums.sort(key=lambda z: (float(z["start"]), int(z["pitch"])))
+            if merged_drums:
+                _amp.write_midi_notes(drums_combined_path, merged_drums, tempo=tempo_us, channel=9, backup_orig=False)
+            else:
+                drums_combined_path = None
+
+    # ---- 2. Unsplit-parent separator-free pass for Stage-2 split parents (>= 2 siblings) ----
+    parent_groups: Dict[str, List[Tuple[str, Path]]] = {}
+    for st in melodic_stems:
+        cat = str(st.get("category") or "melodic").lower()
+        if skip_vocals and cat == "vocal":
+            continue
+        parent = str(st.get("parent") or "").lower()
+        if parent not in ("other", "guitar", "piano"):
+            continue
+        cname = str(st.get("cname") or Path(str(st.get("wet_file", "stem.wav"))).stem)
+        wet_p = wet_dir / str(st.get("wet_file") or f"{cname}.wav")
+        dry_p = dry_dir / str(st.get("dry_file") or f"{cname}.wav")
+        src_wav = dry_p if (transcribe_dry and dry_p.is_file()) else (wet_p if wet_p.is_file() else dry_p)
+        if src_wav.is_file():
+            parent_groups.setdefault(parent, []).append((cname, src_wav))
+
+    parent_events_cache: Dict[str, List[Dict[str, Any]]] = {}
+    sibling_wav_cache: Dict[str, np.ndarray] = {}
+    if preloaded is not None and apply_hygiene:
+        model_p, device_p, _, _ = preloaded
+        for par_name, members in parent_groups.items():
+            if len(members) < 2:
+                continue
+            arrs: List[np.ndarray] = []
+            for cname_m, wp_m in members:
+                w_m, _, _ = load_stereo_audio(wp_m, target_sr=SR_MODEL)
+                sibling_wav_cache[cname_m] = w_m
+                arrs.append(w_m)
+            n_min = min(len(a) for a in arrs)
+            if n_min >= 512:
+                par_sum = np.zeros((n_min, 2), dtype=np.float64)
+                for a in arrs:
+                    par_sum += a[:n_min]
+                p_evs, _, _ = _run_b4_events_on_stereo(
+                    model_p, device_p, par_sum, decode_mode=decode_mode, multi_track=False, eff_tune_cents=tune_cents
+                )
+                parent_events_cache[par_name] = p_evs
+                print(f"  [sepfree-parent] {par_name} ({len(members)} siblings) -> {len(p_evs)} parent events for notch reconciliation", flush=True)
+
+    # ---- 3. Melodic / Bass / Vocal per-track transcription ----
+    for st in melodic_stems:
+        cname = str(st.get("cname") or Path(str(st.get("wet_file", "stem.wav"))).stem)
+        cat = str(st.get("category") or "melodic").lower()
+        parent = str(st.get("parent") or "").lower()
+        slug = str(st.get("slug") or cname).lower()
+        if skip_vocals and cat == "vocal":
+            stem_reports.append({"cname": cname, "category": cat, "skipped": "skip_vocals"})
+            continue
+
+        wet_p = wet_dir / str(st.get("wet_file") or f"{cname}.wav")
+        dry_p = dry_dir / str(st.get("dry_file") or f"{cname}.wav")
+        src_wav = dry_p if (transcribe_dry and dry_p.is_file()) else (wet_p if wet_p.is_file() else dry_p)
+        if not src_wav.is_file():
+            stem_reports.append({"cname": cname, "category": cat, "skipped": f"missing_wav:{src_wav}"})
+            continue
+
+        out_mid = midi_dir / f"{cname}.mid"
+        is_bass_stem = (parent == "bass") or ("bass" in slug)
+        par_evs = parent_events_cache.get(parent) if (not is_bass_stem) else None
+        other_sibs = [
+            sibling_wav_cache[c_o]
+            for c_o, _ in parent_groups.get(parent, ())
+            if c_o != cname and c_o in sibling_wav_cache
+        ] if par_evs else None
+
+        rep = transcribe_melodic(
+            src_wav,
+            out_mid,
+            model_key=model_key,
+            device_str=device_str,
+            decode_mode=decode_mode,
+            is_bass=is_bass_stem,
+            tune_cents=tune_cents,
+            auto_tune=auto_tune,
+            apply_hygiene=apply_hygiene,
+            calibrate_velocities=calibrate_velocities,
+            multi_track=False,
+            tempo_bpm=tempo_bpm,
+            preloaded=preloaded,
+            sepfree_parent_events=par_evs,
+            sepfree_other_sibling_refs=other_sibs,
+        )
+        all_track_specs.append((cname, out_mid, False))
+        total_notes += int(rep.get("notes_final", 0))
+        stem_reports.append({"cname": cname, "category": cat, "role": st.get("role"), **rep})
+        print(f"  [stem] {cname:28s} ({cat:7s}) -> {rep.get('notes_final', 0):4d} notes ({rep.get('elapsed_s', 0.0):.2f}s)", flush=True)
+
+    # Build DAW-ready multi-track MIDI: combined drums as Track 1 (if present) + every melodic/vocal track individually
+    daw_specs: List[Tuple[str, Path, bool]] = []
+    if drums_combined_path is not None and drums_combined_path.is_file():
+        daw_specs.append(("00_drums", drums_combined_path, True))
+    for nm, mp, is_dr in all_track_specs:
+        if not is_dr:
+            daw_specs.append((nm, mp, False))
+    all_tracks_path = out_dir / "00_all_tracks.mid"
+    n_daw_tracks = _merge_midis_to_multitrack(daw_specs, all_tracks_path, tempo_bpm=tempo_bpm) if daw_specs else 0
+
+    summary = {
+        "mode": "split_and_transcribe",
+        "track_name": manifest.get("track_name"),
+        "manifest": str(manifest_path),
+        "out_dir": str(out_dir),
+        "duration_s": manifest.get("duration_s", 0.0),
+        "conservation_snr_db": manifest.get("conservation_snr_db"),
+        "stage2_cluster_backend": manifest.get("stage2_cluster_backend"),
+        "model_key": MODEL_ALIASES.get(str(model_key).lower(), DEFAULT_MODEL_KEY),
+        "n_stems_total": len(stems_list),
+        "n_stems_transcribed": sum(1 for r in stem_reports if "skipped" not in r),
+        "notes_final": total_notes,
+        "drums_pro_report": drums_pro_report,
+        "drums_combined_midi": str(drums_combined_path) if drums_combined_path else None,
+        "all_tracks_midi": str(all_tracks_path) if n_daw_tracks > 0 else None,
+        "n_daw_tracks": n_daw_tracks,
+        "stems": stem_reports,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+    (out_dir / "song_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def clean_existing_midi(
     audio_path: Path,
     in_midi: Path,
@@ -1449,17 +2012,77 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="transcribe.py",
         description=(
-            "dot-research standalone Audio-to-MIDI Transcriber & Pure-DSP Acoustic Hygiene CLI "
+            "dot-research standalone Audio-to-MIDI Transcriber & Full-Song Per-Track Stem Splitter "
             "(early research preview; CPU or CUDA)."
         ),
     )
-    p.add_argument("input_audio", type=Path, help="Input audio file (WAV/FLAC/OGG/AIFF; stereo preserved).")
-    p.add_argument("-o", "--output", type=Path, default=None, help="Output .mid path (default: <input>.mid).")
+    p.add_argument(
+        "input_audio",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Input audio file (WAV/FLAC/MP3/OGG/M4A; stereo preserved). Optional only with `--from-manifest`.",
+    )
+    p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output `.mid` path (single-stem mode) OR output folder path (`--split-stems` / `--split-only` / `--from-manifest`).",
+    )
+    p.add_argument(
+        "--split-stems",
+        action="store_true",
+        help="Full-song mode: run Stages 0->3 per-track stem splitting (wet/dry/fx WAVs) AND transcribe every stem to MIDI.",
+    )
+    p.add_argument(
+        "--split-only",
+        action="store_true",
+        help="Full-song mode: run Stages 0->3 per-track stem splitting (wet/dry/fx WAVs) WITHOUT MIDI transcription.",
+    )
+    p.add_argument(
+        "--from-manifest",
+        type=Path,
+        default=None,
+        help="Transcribe an already-split `stage2_3_manifest.json` folder into per-track MIDIs + combined DAW MIDI.",
+    )
+    p.add_argument(
+        "--transcribe-dry",
+        action="store_true",
+        help="With `--split-stems` / `--from-manifest`, transcribe Stage-3 dried stems instead of wet stems.",
+    )
+    p.add_argument(
+        "--skip-vocals",
+        action="store_true",
+        help="With `--split-stems` / `--from-manifest`, keep vocal WAVs but skip vocal MIDI transcription.",
+    )
+    p.add_argument(
+        "--stage2-backend",
+        choices=("r71_h1_v8_6b", "r71_h1_v8", "legacy_clap"),
+        default="r71_h1_v8_6b",
+        help="Stage-2 per-track clustering backend (default: `r71_h1_v8_6b`, pitch-register-invariant 64-D dry timbre).",
+    )
+    p.add_argument(
+        "--no-auto-split",
+        action="store_true",
+        help="With `--split-stems` / `--split-only`, skip Stage-2 harmonic sub-splitting (keep 6-stem + per-piece drums).",
+    )
+    p.add_argument(
+        "--keep-work",
+        action="store_true",
+        help="With `--split-stems` / `--split-only`, retain the intermediate `_pipeline_work/` directory.",
+    )
     p.add_argument(
         "--mode",
         choices=("melodic", "drums"),
         default="melodic",
-        help="Transcription mode: `melodic` (B4-DA v3 neural polyphonic) or `drums` (pure-DSP GM drums).",
+        help="Single-stem transcription mode: `melodic` (neural polyphonic) or `drums` (pure-DSP GM drums).",
+    )
+    p.add_argument(
+        "--model",
+        choices=("tier2_zeeman", "sepfree_6b", "b4_da_v3"),
+        default="tier2_zeeman",
+        help="Melodic neural checkpoint: `tier2_zeeman` (default, CausalEwald+NoPE+Zeeman-Huginn), `sepfree_6b`, or `b4_da_v3` (100%% synthetic).",
     )
     p.add_argument(
         "--decode",
@@ -1471,7 +2094,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=str,
         default=None,
-        help="Optional local .pt checkpoint path (default: auto-downloads `b4_da_pathc_v3_best.pt` from GitHub Releases).",
+        help="Optional local .pt checkpoint path (overrides `--model` auto-download from GitHub Release `v0.2.0-preview`).",
     )
     p.add_argument(
         "--device",
@@ -1512,10 +2135,125 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+
+    # Full-song per-track manifest transcription (already split)
+    if args.from_manifest is not None:
+        man_p = args.from_manifest.expanduser().resolve()
+        if not man_p.is_file():
+            print(f"ERROR: Manifest not found: {man_p}", file=sys.stderr)
+            return 2
+        out_dir = args.output.expanduser().resolve() if args.output is not None else man_p.parent
+        res = transcribe_from_manifest(
+            man_p,
+            out_dir,
+            checkpoint=args.checkpoint,
+            model_key=args.model,
+            device_str=args.device,
+            decode_mode=args.decode,
+            tune_cents=float(args.tune_cents),
+            auto_tune=bool(args.auto_tune),
+            apply_hygiene=(not args.no_hygiene),
+            calibrate_velocities=(not args.flat_vel),
+            transcribe_dry=bool(args.transcribe_dry),
+            skip_vocals=bool(args.skip_vocals),
+            tempo_bpm=float(args.tempo),
+            skip_sha_check=bool(args.skip_sha_check),
+        )
+        if args.report is not None:
+            rep_p = args.report.expanduser().resolve()
+            rep_p.parent.mkdir(parents=True, exist_ok=True)
+            rep_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(
+            f"[dot-research] Done (from_manifest): {res['n_stems_transcribed']}/{res['n_stems_total']} stems, "
+            f"{res['notes_final']} notes -> {out_dir / 'midi'} ({res['elapsed_s']:.2f}s)"
+        )
+        return 0
+
+    if args.input_audio is None:
+        print("ERROR: `input_audio` is required unless `--from-manifest` is specified.", file=sys.stderr)
+        return 2
     in_audio = args.input_audio.expanduser().resolve()
     if not in_audio.is_file():
         print(f"ERROR: Input audio not found: {in_audio}", file=sys.stderr)
         return 2
+
+    # Full-song per-track stem splitting (+ optional per-track MIDI transcription)
+    if args.split_stems or args.split_only:
+        t_all = time.perf_counter()
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", in_audio.stem).strip("_").lower() or "song"
+        out_dir = (
+            args.output.expanduser().resolve()
+            if args.output is not None
+            else (in_audio.parent / f"{slug}_dot_stems")
+        )
+        try:
+            man_p, wet_dir, dry_dir, fx_dir, drums_unsplit_p = run_stage0_3_split(
+                in_audio,
+                out_dir,
+                device_str=args.device,
+                stage2_backend=args.stage2_backend,
+                no_auto_split=bool(args.no_auto_split),
+                keep_work=bool(args.keep_work),
+            )
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if args.split_only and not args.split_stems:
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            res = {
+                "mode": "split_only",
+                "input": str(in_audio),
+                "out_dir": str(out_dir),
+                "manifest": str(man_p),
+                "stems_wet_dir": str(wet_dir),
+                "stems_dry_dir": str(dry_dir),
+                "stems_fx_dir": str(fx_dir),
+                "stage2_cluster_backend": man.get("stage2_cluster_backend"),
+                "n_stems": int(man.get("n_stems", len(man.get("stems") or []))),
+                "conservation_snr_db": man.get("conservation_snr_db"),
+                "elapsed_s": round(time.perf_counter() - t_all, 3),
+            }
+            if args.report is not None:
+                rep_p = args.report.expanduser().resolve()
+                rep_p.parent.mkdir(parents=True, exist_ok=True)
+                rep_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+            print(
+                f"[dot-research] Done (split_only): {res['n_stems']} per-track stems -> {wet_dir} "
+                f"(SNR={res.get('conservation_snr_db')} dB, {res['elapsed_s']:.1f}s)"
+            )
+            return 0
+
+        res = transcribe_from_manifest(
+            man_p,
+            out_dir,
+            stems_wet_dir=wet_dir,
+            stems_dry_dir=dry_dir,
+            drums_unsplit_path=drums_unsplit_p,
+            checkpoint=args.checkpoint,
+            model_key=args.model,
+            device_str=args.device,
+            decode_mode=args.decode,
+            tune_cents=float(args.tune_cents),
+            auto_tune=bool(args.auto_tune),
+            apply_hygiene=(not args.no_hygiene),
+            calibrate_velocities=(not args.flat_vel),
+            transcribe_dry=bool(args.transcribe_dry),
+            skip_vocals=bool(args.skip_vocals),
+            tempo_bpm=float(args.tempo),
+            skip_sha_check=bool(args.skip_sha_check),
+        )
+        res["total_wall_s"] = round(time.perf_counter() - t_all, 3)
+        (out_dir / "song_report.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        if args.report is not None:
+            rep_p = args.report.expanduser().resolve()
+            rep_p.parent.mkdir(parents=True, exist_ok=True)
+            rep_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(
+            f"[dot-research] Done (split_and_transcribe): {res['n_stems_transcribed']}/{res['n_stems_total']} stems, "
+            f"{res['notes_final']} total notes -> {out_dir} ({res['total_wall_s']:.1f}s)"
+        )
+        return 0
 
     out_midi = (
         args.output.expanduser().resolve()
@@ -1543,6 +2281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             in_audio,
             out_midi,
             checkpoint=args.checkpoint,
+            model_key=args.model,
             device_str=args.device,
             decode_mode=args.decode,
             is_bass=bool(args.is_bass),

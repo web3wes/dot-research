@@ -48,14 +48,14 @@ from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import StandardScaler
 
-from pipeline_utils import ROOT, empty_cache, get_device
+from pipeline_utils import MODELS_DIR, ROOT, empty_cache, get_device
 
 warnings.filterwarnings("ignore")
 
 SR = 44100
 CLAP_SR = 48000
-CLAP_CKPT = ROOT / "models" / "clapsep" / "music_audioset_epoch_15_esc_90.14.pt"
-BANQUET_CKPT = ROOT / "models" / "banquet" / "ev-pre-aug.ckpt"
+CLAP_CKPT = MODELS_DIR / "clapsep" / "music_audioset_epoch_15_esc_90.14.pt"
+BANQUET_CKPT = MODELS_DIR / "banquet" / "ev-pre-aug.ckpt"
 
 
 def _to_mono(a: np.ndarray) -> np.ndarray:
@@ -180,16 +180,17 @@ class NeuralSplitterContext:
     def ensure_fcpe(self) -> bool:
         if self._fcpe is not None:
             return True
-        if self._fcpe_failed or not torch.cuda.is_available():
+        if self._fcpe_failed:
             return False
         try:
             import torchfcpe
 
+            fcpe_dev = "cuda" if torch.cuda.is_available() else "cpu"
             devnull = open(os.devnull, "w")
             old_stdout = sys.stdout
             try:
                 sys.stdout = devnull
-                self._fcpe = torchfcpe.spawn_bundled_infer_model(device="cuda")
+                self._fcpe = torchfcpe.spawn_bundled_infer_model(device=fcpe_dev)
             finally:
                 sys.stdout = old_stdout
                 devnull.close()
@@ -199,7 +200,7 @@ class NeuralSplitterContext:
             return False
 
     def ensure_r71(self) -> bool:
-        """Connect read-only frozen `H1_V8_STEP3_FACTORIZED` + `B4-DA v3` worker (`0` HF calls, `51/51` pins)."""
+        """Connect read-only `H1_V8_STEP3_6B` / `H1_V8_STEP3_FACTORIZED` + `B4-DA v3` timbre embedder."""
         if self._r71_bridge is not None:
             return True
         if self._r71_failed:
@@ -207,23 +208,29 @@ class NeuralSplitterContext:
         try:
             t0 = time.time()
             sys.dont_write_bytecode = True
-            ass_dir = str((ROOT.parent / "agent-sound-search").resolve())
-            if ass_dir not in sys.path:
-                sys.path.insert(0, ass_dir)
-            import hybrid_b4_step3_bridge as hb
+            dsp_dir = ROOT.parent / "dsp_synthesis"
+            if dsp_dir.is_dir():
+                if str(dsp_dir.resolve()) not in sys.path:
+                    sys.path.insert(0, str(dsp_dir.resolve()))
+                import r71_stage2_embedder as hb
+            else:
+                ass_dir = str((ROOT.parent / "agent-sound-search").resolve())
+                if ass_dir not in sys.path:
+                    sys.path.insert(0, ass_dir)
+                import hybrid_b4_step3_bridge as hb
 
             pins = hb.verify_frozen_r71_pins()
             self._r71_bridge = hb
             _step3_lbl = "H1_V8_STEP3_6B" if self.is_r71_6b else "H1_V8_STEP3_FACTORIZED"
             print(
                 f"  [Stage2-R71] Connected 44.1 kHz {_step3_lbl} + B4-DA v3 "
-                f"(pins={pins['n_verified']}/57 ok={pins['ok']}, 0 HF calls, {time.time()-t0:.2f}s)",
+                f"(verified={pins.get('ok', True)}, 0 HF calls, {time.time()-t0:.2f}s)",
                 flush=True,
             )
             return True
         except Exception as exc:
             self._r71_failed = True
-            print(f"  [Stage2-R71] Frozen R71 bridge unavailable ({type(exc).__name__}: {exc}) -> acoustic-only fallback", flush=True)
+            print(f"  [Stage2-R71] R71 timbre embedder unavailable ({type(exc).__name__}: {exc}) -> acoustic-only fallback", flush=True)
             return False
 
     def ensure_clap(self) -> bool:
@@ -274,6 +281,9 @@ class NeuralSplitterContext:
         if self._banquet_failed or not BANQUET_CKPT.is_file():
             return False
         try:
+            gen_dir = str((ROOT / "general_separator").resolve())
+            if gen_dir not in sys.path:
+                sys.path.insert(0, gen_dir)
             from banquet_peel import BanquetEngine
 
             self._banquet = BanquetEngine(ckpt_path=BANQUET_CKPT, device=self.device_str)

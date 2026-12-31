@@ -9,6 +9,9 @@ __pycache__/
 models/*.pt
 models/*.pth
 models/*.ckpt
+pipeline/models/
+pipeline/input/
+pipeline/output/
 *.wav
 *.flac
 *.mp3

@@ -1,0 +1,11 @@
+# Full dependencies for 100%-parity end-to-end per-track stem splitting + MIDI transcription
+# (`python transcribe.py full_song.mp3 --split-stems -o out_song/` or `--split-only`).
+# Install: pip install -r requirements-full.txt
+# (For CUDA GPU acceleration, install the matching PyTorch wheel from https://pytorch.org/get-started/locally/)
+-r requirements.txt
+audio-separator>=0.30.0
+librosa>=0.10.0
+scikit-learn>=1.3.0
+soxr>=0.3.7
+imageio-ffmpeg>=0.5.1
+torchfcpe>=0.0.4

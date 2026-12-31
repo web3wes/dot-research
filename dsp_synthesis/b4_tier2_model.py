@@ -359,7 +359,7 @@ class StereoHarmNetV7Tier2(StereoHarmNetV7Universal):
 
 
 def load_b4_tier2_from_checkpoint(ckpt_path: Path, device: torch.device) -> StereoHarmNetV7Tier2:
-    ck = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     cfg = dict(ck.get("tier2_cfg") or {}) if isinstance(ck, dict) else {}
     model = StereoHarmNetV7Tier2(
         d_model=256,
@@ -375,8 +375,10 @@ def load_b4_tier2_from_checkpoint(ckpt_path: Path, device: torch.device) -> Ster
         d_zeeman=int(cfg.get("d_zeeman", 128)),
         zeeman_heads=int(cfg.get("zeeman_heads", 4)),
         zeeman_r_eval=int(cfg.get("zeeman_r_eval", 4)),
-    ).to(device)
+    )
     sd = ck["model_state"] if isinstance(ck, dict) and "model_state" in ck else ck
     model.load_state_dict(sd, strict=True)
+    if torch.device(device).type != "cpu":
+        model = model.to(device)
     model.eval()
     return model

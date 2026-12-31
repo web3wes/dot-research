@@ -28,7 +28,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from audio_separator.separator import Separator
-from pipeline_utils import ROOT, SEP_MODELS_DIR as MODELS_DIR, ensure_ffmpeg_on_path, find_active_audio_spans, get_separator_kwargs, empty_cache
+from pipeline_utils import OUTPUT_DIR, ROOT, SEP_MODELS_DIR as MODELS_DIR, ensure_ffmpeg_on_path, find_active_audio_spans, get_separator_kwargs, empty_cache
 
 FFMPEG = ensure_ffmpeg_on_path()
 
@@ -476,7 +476,7 @@ def find_loudest_window(mono: np.ndarray, sr: int, win_s: float = 18.0) -> float
 
 
 def run_adaptive_stage1(track_name: str):
-    base = ROOT / "output" / track_name
+    base = OUTPUT_DIR / track_name
     stems_dir = base / "stems"
     deep_dir = base / "deep_split"
     drums_out = deep_dir / "drums_adaptive"

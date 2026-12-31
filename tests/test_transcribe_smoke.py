@@ -155,6 +155,80 @@ def run_smoke_tests(checkpoint: str | None = None, device: str = "cpu", skip_mel
             assert p_mel == [60, 64, 67, 71], f"Expected exact Cmaj7 [60, 64, 67, 71], got {p_mel}"
             print(f"[PASS] melodic ({device}): exact Cmaj7 pitches {p_mel} ({len(n_mel)} notes)")
 
+            # 5. Per-track manifest workflow (`--from-manifest`: cross-bleed `transcribe_drums_pro` +
+            #    sub-F1 bass delegation + 2-sibling `other` unsplit-parent reconciliation + DAW multitrack)
+            song_dir = td / "song_split_demo"
+            wet_dir = song_dir / "stems_wet"
+            dry_dir = song_dir / "stems_dry"
+            wet_dir.mkdir(parents=True, exist_ok=True)
+            dry_dir.mkdir(parents=True, exist_ok=True)
+
+            y_kick = np.zeros((len(t), 2), dtype=np.float64)
+            for tk in (0.5, 1.5, 2.5):
+                m = (t >= tk) & (t < tk + 0.18)
+                lt = t[m] - tk
+                ph = 2.0 * math.pi * np.cumsum(55.0 + 95.0 * np.exp(-35.0 * lt)) / SR
+                sig = 0.7 * np.sin(ph) * np.exp(-16.0 * lt)
+                y_kick[m, 0] += sig
+                y_kick[m, 1] += sig
+            y_snare = np.zeros((len(t), 2), dtype=np.float64)
+            for ts in (1.0, 2.0, 3.0):
+                m = (t >= ts) & (t < ts + 0.16)
+                lt = t[m] - ts
+                sig = (0.45 * np.sin(2.0 * math.pi * 210.0 * lt) + 0.45 * rng.standard_normal(len(lt))) * np.exp(-22.0 * lt)
+                y_snare[m, 0] += sig
+                y_snare[m, 1] += sig
+            y_bass = _synth_note(t, 440.0 * (2.0 ** ((48 - 69) / 12.0)), 0.4, 1.4, pan=0.0, amp=0.35)
+            y_lead = _synth_note(t, 440.0 * (2.0 ** ((76 - 69) / 12.0)), 2.2, 1.2, pan=0.4, amp=0.30)
+
+            for fname, arr in (
+                ("01_kick.wav", y_kick),
+                ("02_snare.wav", y_snare),
+                ("03_bass.wav", y_bass),
+                ("04_other_keys_pad.wav", y_ch),
+                ("05_other_lead_synth.wav", y_lead),
+            ):
+                sf.write(str(wet_dir / fname), arr, SR)
+                sf.write(str(dry_dir / fname), arr, SR)
+
+            manifest = {
+                "track_name": "synthetic_demo",
+                "sample_rate": SR,
+                "duration_s": 4.0,
+                "conservation_snr_db": 40.0,
+                "stage2_cluster_backend": "r71_h1_v8_6b",
+                "n_stems": 5,
+                "stems": [
+                    {"cname": "01_kick", "category": "drum", "drum_piece": "kick", "slug": "kick", "role": "Drum Piece (kick)", "parent": "drums", "wet_file": "01_kick.wav", "dry_file": "01_kick.wav"},
+                    {"cname": "02_snare", "category": "drum", "drum_piece": "snare", "slug": "snare", "role": "Drum Piece (snare)", "parent": "drums", "wet_file": "02_snare.wav", "dry_file": "02_snare.wav"},
+                    {"cname": "03_bass", "category": "melodic", "slug": "bass", "role": "Bass", "parent": "bass", "wet_file": "03_bass.wav", "dry_file": "03_bass.wav"},
+                    {"cname": "04_other_keys_pad", "category": "melodic", "slug": "other_keys_pad", "role": "Keys Pad", "parent": "other", "wet_file": "04_other_keys_pad.wav", "dry_file": "04_other_keys_pad.wav"},
+                    {"cname": "05_other_lead_synth", "category": "melodic", "slug": "other_lead_synth", "role": "Lead Synth", "parent": "other", "wet_file": "05_other_lead_synth.wav", "dry_file": "05_other_lead_synth.wav"},
+                ],
+            }
+            man_p = song_dir / "stage2_3_manifest.json"
+            man_p.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+            cmd_m = [py, "-B", str(CLI), "--from-manifest", str(man_p), "-o", str(song_dir), "--device", device]
+            if checkpoint:
+                cmd_m += ["--checkpoint", checkpoint]
+            r_man = subprocess.run(cmd_m, capture_output=True, text=True, check=False)
+            assert r_man.returncode == 0, f"from-manifest failed:\n{r_man.stdout}\n{r_man.stderr}"
+            rep_s = json.loads((song_dir / "song_report.json").read_text(encoding="utf-8"))
+            assert rep_s["n_stems_transcribed"] == 5, rep_s
+            assert (song_dir / "00_drums_combined.mid").is_file()
+            assert (song_dir / "00_all_tracks.mid").is_file()
+            dr_comb = _read_midi_notes(song_dir / "00_drums_combined.mid")
+            assert len([n for n in dr_comb if n[2] == 36]) == 3, dr_comb
+            assert len([n for n in dr_comb if n[2] in (37, 38, 39)]) == 3, dr_comb
+            all_tr = mido.MidiFile(str(song_dir / "00_all_tracks.mid"))
+            # meta track + drums + bass + keys_pad + lead_synth = 5 tracks
+            assert len(all_tr.tracks) == 5, f"Expected 5 tracks in 00_all_tracks.mid, got {len(all_tr.tracks)}"
+            print(
+                f"[PASS] --from-manifest ({device}): 5/5 per-track stems (drums_pro + sepfree-parent + bass + 2 other) -> "
+                f"00_drums_combined.mid ({len(dr_comb)} hits) + 00_all_tracks.mid ({len(all_tr.tracks)-1} instrument tracks)"
+            )
+
     print("ALL TRANSCRIBE SMOKE TESTS PASSED!")
 
 

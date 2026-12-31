@@ -2,35 +2,76 @@
 
 `dot-research` is the public research mirror of the **dot** project: investigating how to invert finished stereo recordings into **genuinely editable DAW components** — 1-note-to-1-sound multi-track MIDI, dry instrument/wavetable patches, and explicit reversible FX/mixing parameters — without falling back on brittle black-box audio vocoders.
 
-> **Research Preview Status & Beta Roadmap:** You can try our **polyphonic MIDI transcription & pure-DSP acoustic hygiene CLI (`transcribe.py`) right now** using the attached synthetic-trained preview checkpoint (`v0.1.0-preview`). We are actively working toward an **official beta release once our full pipeline clears our target quality threshold on held-out blind testing**.
+> **Research Preview Status & Beta Roadmap:** You can try our **full current per-track stem separation + polyphonic MIDI transcription stack (`transcribe.py`) right now** at 100% parity with our active research models (Release `v0.2.0-preview`). We are actively working toward an **official beta release once our full pipeline clears our target quality threshold on held-out blind testing**.
 >
-> **Safety & Provenance Notice:** This repository contains pure research methodology, benchmark builders, experimental records, DSP/ML Python code, Rust VST3/SFZ host code, 98 deterministic unit/physics contracts, and **100% synthetic-trained preview transcription weights** (via GitHub Release `v0.1.0-preview`, `0` copyrighted commercial audio enrolled). It intentionally excludes all copyrighted commercial audio, commercial song recipes/MIDI derivatives, proprietary VST states/catalogs, and private blind-evaluation grading keys.
+> **Safety & Provenance Notice:** This repository contains pure research methodology, benchmark builders, experimental records, DSP/ML Python code, Rust VST3/SFZ host code, 98 deterministic unit/physics contracts, and **neural transcription & dry-timbre checkpoints** (via GitHub Release `v0.2.0-preview` — strictly `float32` neural weights, `0` audio or MIDI files). It intentionally excludes all copyrighted commercial audio, commercial song recipes/MIDI derivatives, proprietary VST states/catalogs, and private blind-evaluation grading keys.
 
 ---
 
-## Try MIDI Transcription Now (3-Step Quickstart)
+## Try It Now — Choose Your Workflow (Research Preview)
 
-Works out of the box on **CPU or CUDA** (Windows / macOS / Linux) with zero DAW or VST plugins required:
+Works out of the box on **Windows / macOS / Linux** (CPU, Apple MPS, or NVIDIA CUDA) with zero commercial DAW or VST plugins required. Pick whichever workflow fits your audio:
+
+### Option A — Transcribe a Stem Directly (Fastest, Lightweight Install)
+
+Best if you already have an instrument stem (keys, synth, guitar, bass, vocals, drums) or a 2–4 instrument stereo sub-mix:
 
 ```bash
 git clone https://github.com/web3wes/dot-research.git
 cd dot-research
 pip install -r requirements.txt
 
-# Transcribe a melodic stem (keys, synth, guitar, strings, bass, vocals):
-# First run auto-downloads `b4_da_pathc_v3_best.pt` (39.6 MB) from Release v0.1.0-preview and verifies SHA-256.
+# Polyphonic melodic stem -> MIDI
+# First run auto-downloads `b4_tier2_zeeman_best.pt` (41.1 MB) from Release v0.2.0-preview and verifies SHA-256.
 python transcribe.py path/to/your_stem.wav -o out.mid
 
 # Optional: verify your local install end-to-end on synthetic stereo audio (CPU-safe):
 python tests/test_transcribe_smoke.py
 ```
 
+### Option B — Full Song → Per-Track Separated Stems + Per-Track MIDI (`--split-stems`)
+
+Drop any full mixed song (`.mp3`, `.wav`, `.flac`, `.m4a`) and get **our exact current separation & transcription stack**:
+- **Stages 0–3 Per-Track Separation:** 6-stem `BS-RoFormer-SW` → per-piece `MDX23C-DrumSep` (`kick`, `snare`, `toms`, `hh`, `crash`, `ride`, `residual`) + `Karaoke RoFormer` lead/backing vocals → Stage-2 neural per-track harmonic sub-splitting using our **`r71_h1_v8_6b` 64-D pitch-register-invariant dry-timbre encoder** + `torchfcpe` monophonic lead peeling → Stage-3 stereo/mono UVR drying (`wet == dry + fx_only`).
+- **Full-Parity Per-Track Transcription:** `b4_tier2_zeeman` (`CausalEwald + NoPE + Zeeman-Huginn` + `v6_survival_bond`) with **unsplit-parent separator-free chord reconciliation** (`reconcile_sibling_notes_with_sepfree_parent`), **Layer-4 `< MIDI 29` sub-bass delegation**, **cross-stem Wiener bleed-subtracted drum transcription** (`transcribe_drums_pro`), pure-math acoustic hygiene, and audio-calibrated velocities.
+
+```bash
+pip install -r requirements-full.txt
+
+# 1. Full song -> per-track wet/dry/FX WAV stems + per-track MIDI + combined DAW MIDI:
+python transcribe.py path/to/full_song.mp3 --split-stems -o out_song/
+
+# 2. Or split per-track WAV stems ONLY (skip MIDI transcription):
+python transcribe.py path/to/full_song.mp3 --split-only -o out_song/
+```
+
+**Output layout from `--split-stems`:**
+```text
+out_song/
+├── stems_wet/              # Per-track wet stereo WAVs (01_kick.wav, 02_snare.wav, 05_bass.wav, 06_guitar_lead.wav, ...)
+├── stems_dry/              # Per-track dereverbed/de-echoed dry WAVs (wet == dry + fx_only)
+├── stems_fx_only/          # Per-track isolated reverb/echo FX tails
+├── stems_unsplit/          # Stage-0 unsplit drums.wav for cross-stem drum bleed cross-verification
+├── midi/                   # Matching per-track MIDI for every stem (01_kick.mid, ..., 06_guitar_lead.mid, ...)
+├── 00_drums_combined.mid   # Cross-bleed-subtracted full drum kit on GM channel 10
+├── 00_all_tracks.mid       # Single DAW-ready multi-track MIDI (every stem on its own named track)
+├── stage2_3_manifest.json  # Stage 0–3 split metadata, purity audit & exact conservation SNR
+└── song_report.json        # Full provenance, parent-reconcile & per-stem transcription stats
+```
+
+> **Hardware & Auto-Download Note:** Stem-only transcription (`Option A`) runs cleanly on CPU and instantaneously on GPU. Full-song separation (`Option B`) auto-downloads both open-source `audio-separator` weights (`BS-RoFormer-SW`, `MDX23C-DrumSep`, `Karaoke RoFormer`, `UVR De-Echo`) and our verified `v0.2.0-preview` weights into `~/.cache/dot-research/models/` on first run (no 2.2 GB Music-CLAP download needed under default `r71_h1_v8_6b`). Works on CPU/MPS/CUDA; a GPU with `>= 8 GB` VRAM is strongly recommended for full songs.
+
 ### Common Modes & Flags
 
 | Use Case | Command |
 |---|---|
-| **Polyphonic melodic stem** (keys / pad / guitar / brass / vocal) | `python transcribe.py keys.wav -o keys.mid` |
-| **Bass stem** (enables pluck-lock & low-end hygiene) | `python transcribe.py bass.wav -o bass.mid --is-bass` |
+| **Full song → per-track stems + MIDI** | `python transcribe.py song.mp3 --split-stems -o out_song/` |
+| **Full song → per-track stems only** | `python transcribe.py song.mp3 --split-only -o out_song/` |
+| **Re-transcribe already-split stems** | `python transcribe.py --from-manifest out_song/stage2_3_manifest.json -o out_song/` |
+| **Polyphonic melodic stem** (default `tier2_zeeman`) | `python transcribe.py keys.wav -o keys.mid` |
+| **Compare models** (`tier2_zeeman`, `sepfree_6b`, or 100%-synthetic `b4_da_v3`) | `python transcribe.py keys.wav -o keys.mid --model b4_da_v3` |
+| **Select Stage-2 backend** (`r71_h1_v8_6b` default, `r71_h1_v8`, `legacy_clap`) | `python transcribe.py song.mp3 --split-stems --stage2-backend r71_h1_v8 -o out/` |
+| **Bass stem** (enables `< MIDI 29` sub-bass delegation + pluck-lock) | `python transcribe.py bass.wav -o bass.mid --is-bass` |
 | **Detuned / varispeed stem** (auto-detects `A4` offset vs `440 Hz`) | `python transcribe.py tape_keys.wav -o keys.mid --auto-tune` |
 | **Multi-track instrument clustering** (stereo pan + timbre embeddings) | `python transcribe.py stereo_duet.wav -o duet.mid --multi-track` |
 | **Drum stem** (pure-DSP GM drums on channel 10, no PyTorch needed) | `python transcribe.py drums.wav -o drums.mid --mode drums` |
@@ -38,19 +79,21 @@ python tests/test_transcribe_smoke.py
 | **Raw neural output** (skip acoustic ghost pruning to inspect raw `B4`) | `python transcribe.py keys.wav -o raw.mid --no-hygiene` |
 | **Force CPU** or use a local checkpoint | `python transcribe.py keys.wav -o out.mid --device cpu --checkpoint path/to/model.pt` |
 
-> **Working from a full mixed song?** `B4-DA v3` works best on **isolated instrument stems** (or 2–4 instrument stereo sub-mixes). For full commercial mixes with drums + vocals + dense rhythm sections, separate stems first using an open-source separator such as [`audio-separator`](https://github.com/nomadkaraoke/python-audio-separator) (BS-RoFormer) or [`demucs`](https://github.com/facebookresearch/demucs), then run `transcribe.py` on each stem (and `--mode drums` on the drum stem).
+### Attached Checkpoints & Provenance (`v0.2.0-preview`)
 
-### Preview Checkpoint Details (`v0.1.0-preview`)
+All checkpoints are strictly `float32` neural weights auto-downloaded on demand from [Release `v0.2.0-preview`](https://github.com/web3wes/dot-research/releases/tag/v0.2.0-preview) with exact SHA-256 verification (zero audio/MIDI files stored; zero blind-evaluation leakage):
 
-- **Model:** `b4_da_pathc_v3_best.pt` (`StereoHarmNetV7Universal`, `39.6 MB`, `d_model=256`, 88-key `MIDI 21..108`, `10 ms` hop, exact IEEE-754 `c^0` gain invariance and `L <-> R` stereo equivariance)
-- **SHA-256:** `1c523eb2ad6534eecabe85e29c93134bbfa146d415ecc51ee93c18fb2f8ba824`
-- **Training Data Provenance:** **100% synthetic + open academic data (`0` commercial recordings enrolled)** — synthetic multi-instrument scenes with production FX augmentation (overdrive, chorus, delay, reverb, sidechain ducking, EQ tilt, room space).
-- **Pre-Registered Benchmark Performance (unseen validation):**
-  - `ProdReal-Val` (wet/FX production scenes): **`0.9136` M50 F1**
-  - Protected voicings (unisons, `Maj7`/`add9` clusters, octave doublings): **`0.9496` M50 F1**
-  - Separator-free 2–5 track stereo mixes (`SepFree_K2to5_MixProbe_24`): **`0.8966` M50 F1**
-  - Null / reverb-rest / sidechain-retrigger / noise-percussion false positives: **`0 / 0 / 0`**
-- **Default Decoder (`v6_survival_bond`) + Acoustic Hygiene:** Combines the G08 living survival-threshold sustained-bond decoder (recovering slow-swell pads without reverb-tail FPs) with pure-math `audio_midi_pro.py` hygiene (formant-inverted overtone lock, coprime `H2/H3` checks, `+50 ct` Hann-DFT Rayleigh saddle-valley pruning for wide-chorused synths, and narrowband audio-locked velocity calibration).
+| Checkpoint | Size | Role | Provenance | SHA-256 (prefix) |
+|---|---|---|---|---|
+| `b4_tier2_zeeman_best.pt` | `41.1 MB` | **Default transcriber** (`StereoHarmNetV7Tier2`: `CausalEwald + NoPE + Zeeman-Huginn`) | Synthetic physics regimes + fine-tuned on non-redistributed train stems | `737c7723e25aa29b` |
+| `b4_sepfree_6b_best.pt` | `39.6 MB` | Stage 6B Arm 3 separator-free & wide-chorus transcriber (`StereoHarmNetV7Universal`) | Synthetic physics regimes + fine-tuned on non-redistributed train stems | `701dca5e31b3c799` |
+| `b4_da_pathc_v3_best.pt` | `39.6 MB` | Clean synthetic baseline (`--model b4_da_v3`) & Stage-2 note anchor (`ProdReal M50 = 0.914`) | **100% synthetic + open academic data** (`0` commercial audio) | `1c523eb2ad6534ee` |
+| `h1_v8b_adj_best.pt` | `42.4 MB` | Frozen 92-key Stage-3.2A stereo core encoder for Stage-2 timbre clustering | **100% synthetic + open academic data** (`0` commercial audio) | `88ed40aee04b6570` |
+| `h1_v8_step3_6b_best.pt` | `6.4 MB` | **Default Stage-2 timbre head** (`r71_h1_v8_6b`, pitch-register-invariant 64-D dry timbre) | Synthetic VST/catalog probes + fine-tuned on non-redistributed train stems | `00bff818b0f4952a` |
+| `h1_v8_step3_full_best.pt` | `6.4 MB` | Clean synthetic Stage-2 timbre head (`--stage2-backend r71_h1_v8`) | **100% synthetic + open academic data** (`0` commercial audio) | `8e5db1fbb7eed4d0` |
+
+- **Exact Hard Symmetries (Verified on All Models):** IEEE-754 `0.0` `c^0` gain invariance (`0.5x == 2.0x`), `0.0` `L <-> R` stereo swap equivariance, and `0` digital-silence / reverb-rest / noise-percussion false positives.
+- **Default Decoder (`v6_survival_bond`) + Acoustic Hygiene:** Combines the G08 living survival-threshold sustained-bond decoder with pure-math `audio_midi_pro.py` hygiene (formant-inverted overtone lock, coprime `H2/H3` checks, `+50 ct` Hann-DFT Rayleigh saddle-valley pruning for wide-chorused synths, Gate-14 decaying tail trim, and narrowband audio-locked velocity calibration).
 
 ---
 
@@ -71,7 +114,7 @@ python tests/test_transcribe_smoke.py
 
 | Research Area | Core Method / Physics | Code & Docs |
 |---|---|---|
-| **Standalone MIDI Transcription CLI** | Auto-downloading `B4-DA v3` + `v6_survival_bond` decoder + acoustic hygiene + pure-DSP drum & MIDI-cleanup modes | [`transcribe.py`](transcribe.py), [`requirements.txt`](requirements.txt) |
+| **Standalone Transcription & Split CLI** | Stem-in→MIDI-out (`B4-DA v3` + `v6_survival_bond` + acoustic hygiene) OR full-song `--split-stems` / `--split-only` per-track WAV stems + per-track MIDI | [`transcribe.py`](transcribe.py), [`requirements.txt`](requirements.txt), [`requirements-full.txt`](requirements-full.txt) |
 | **Methodology & Blind Governance (`v11`)** | Evidence preservation, perceptual synthesis, blind custody guards, E6 governance checks, calibration tools | [`methodology/research-methodology-v11/`](methodology/research-methodology-v11/) |
 | **Research Trajectory & Learnings** | Cumulative catalog of hits, falsifications, retired directions (`G01`–`G08`), and cross-song zero-recipe audits | [`research/LEARNINGS.md`](research/LEARNINGS.md), [`research/RESEARCH_SNAPSHOT.md`](research/RESEARCH_SNAPSHOT.md), [`research/G08_RESEARCH_RECORD.md`](research/G08_RESEARCH_RECORD.md) |
 | **Exact Separable 2D JTFS + 7-Fiber Residuals** | Separable batched 2D Joint Time–Frequency Scattering (`1.06e-7` parity vs. brute-force 2D `ifft2`, `8–23x` faster) capturing causal attack sharpness & modulation texture | [`dsp_synthesis/acoustic_fiber_jtfs.py`](dsp_synthesis/acoustic_fiber_jtfs.py) |
@@ -94,8 +137,10 @@ dot-research/
 ├── README.md
 ├── LICENSE                            # MIT License
 ├── CITATIONS.md                       # Full upstream academic & open-source attributions
-├── requirements.txt                   # Minimal cross-platform Python deps for `transcribe.py`
-├── transcribe.py                      # Standalone MIDI transcription & pure-DSP hygiene CLI
+├── requirements.txt                   # Minimal cross-platform Python deps for stem transcription
+├── requirements-full.txt              # Full deps for `--split-stems` / `--split-only` per-track separation + MIDI
+├── transcribe.py                      # Standalone stem transcription & full-song split+transcribe CLI
+├── tests/                             # CPU-safe end-to-end install smoke tests (`test_transcribe_smoke.py`)
 ├── methodology/                       # v11 research methodology kit, perceptual synthesis, & blind custody
 ├── research/                          # R71-Branch-G learnings, snapshots, G08 record, benchmark builders & study code
 ├── pipeline/                          # Stage 0–4 separation, dynamic splitting, drying & handoff orchestration

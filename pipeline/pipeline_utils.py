@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parent
-MODELS_DIR = ROOT / "models"
+_MODELS_OVERRIDE = os.environ.get("DOT_MODELS_DIR", "").strip()
+MODELS_DIR = Path(_MODELS_OVERRIDE).resolve() if _MODELS_OVERRIDE else (ROOT / "models")
 SEP_MODELS_DIR = MODELS_DIR / "audio_separator"
 _WORK_OVERRIDE = os.environ.get("DOT_WORK_DIR", "").strip()
 _WORK_ROOT = Path(_WORK_OVERRIDE).resolve() if _WORK_OVERRIDE else ROOT
@@ -25,6 +26,9 @@ def get_device(prefer: Optional[str] = None) -> str:
 
     if prefer:
         return prefer
+    env_dev = os.environ.get("DOT_FORCE_DEVICE", "").strip().lower()
+    if env_dev in ("cpu", "cuda", "mps"):
+        return env_dev
     if torch.cuda.is_available():
         return "cuda"
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
