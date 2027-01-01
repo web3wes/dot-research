@@ -8,6 +8,24 @@
 
 ---
 
+<a id="general-research-harness"></a>
+## General Research Harness & Methodology (`v11` — Domain-Agnostic)
+
+Looking for our **general, domain-agnostic AI research harness and methodology** (not audio-specific)? Start here:
+
+- **Landing Page & Agent Copy-Paste Prompts:** [`methodology/README.md`](methodology/README.md)
+- **Self-Contained Portable Kit (`v11`):** [`methodology/research-methodology-v11/`](methodology/research-methodology-v11/)
+
+`research-methodology-v11/` is a standalone research operating system for single autonomous AI agents or multi-agent research teams (Coordinator, Independent `E6` Research Director, Blind Data Custodian, and Domain Specialists) working on hard scientific, engineering, modeling, or empirical problems in **any domain**. It bundles 8 core methodology specifications (`core/`), swappable agent role definitions (`roles/`), study/protocol/report/handoff templates (`templates/`), and zero-dependency Python 3.9+ enforcement tools (`tools/`: `sys.addaudithook` blind custody guard, `E6` two-phase blind boundary & SHA-256 verifier, `M=10` tie-preserving ECE calibration + reversible inferred-layer cut-out, and a 5-stage `verify_kit.py` self-test).
+
+```bash
+git clone https://github.com/web3wes/dot-research.git
+cd dot-research/methodology/research-methodology-v11
+python -I -B tools/verify_kit.py
+```
+
+---
+
 ## Try It Now — Choose Your Workflow (Research Preview)
 
 Works out of the box on **Windows / macOS / Linux** (CPU, Apple MPS, or NVIDIA CUDA) with zero commercial DAW or VST plugins required. Pick whichever workflow fits your audio:
